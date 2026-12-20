@@ -189,6 +189,10 @@ pub enum Setting {
     OpenFilesInNewWindow,
     /// 播放界面的过渡动画。
     Animations,
+    /// Separate workspace panels into rounded cards.
+    Cards,
+    /// Place tab close buttons on the left.
+    TabCloseLeft,
     /// 鼠标滚轮平滑滚动（`editor.smoothScrolling`）。
     SmoothScrolling,
     /// 窗口的背景图片（`ui.backgroundImage`）。

@@ -231,6 +231,8 @@ pub(super) const TOP_LEVEL: &[Field] = &[
 const UI: &[Field] = &[
     string_field!("font", ui_font),
     bool_field!("animations", ui_animations),
+    bool_field!("cards", ui_cards),
+    bool_field!("tabCloseLeft", ui_tab_close_left),
     bool_field!("expandLongNames", ui_expand_long_names),
     Field {
         key: "size",

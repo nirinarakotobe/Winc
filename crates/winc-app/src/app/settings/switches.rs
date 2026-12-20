@@ -60,6 +60,8 @@ impl App {
             Setting::RestoreWindow => self.config.restore_window != Some(false),
             Setting::OpenFilesInNewWindow => self.config.open_files_in_new_window == Some(true),
             Setting::Animations => self.animations_on(),
+            Setting::Cards => self.config.ui_cards == Some(true),
+            Setting::TabCloseLeft => self.config.ui_tab_close_left == Some(true),
             Setting::SmoothScrolling => self.smooth_scrolling(),
             Setting::CompactFolders => self.config.compact_folders != Some(false),
             Setting::TreeDetails => self.tree_details(),
@@ -228,6 +230,8 @@ impl App {
             Setting::RestoreWindow => self.config.restore_window = Some(on),
             Setting::OpenFilesInNewWindow => self.config.open_files_in_new_window = Some(on),
             Setting::Animations => self.config.ui_animations = Some(on),
+            Setting::Cards => self.config.ui_cards = Some(on),
+            Setting::TabCloseLeft => self.config.ui_tab_close_left = Some(on),
             Setting::SmoothScrolling => self.config.smooth_scrolling = Some(on),
             Setting::CompactFolders => self.config.compact_folders = Some(on),
             Setting::TreeDetails => self.config.tree_show_details = Some(on),
@@ -340,7 +344,11 @@ impl App {
         }
         if matches!(
             setting,
-            Setting::Minimap | Setting::LineNumbers | Setting::StatusBar | Setting::Outline
+            Setting::Minimap
+                | Setting::LineNumbers
+                | Setting::StatusBar
+                | Setting::Outline
+                | Setting::Cards
         ) {
             self.relayout();
         }

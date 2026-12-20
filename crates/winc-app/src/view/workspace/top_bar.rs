@@ -361,7 +361,15 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
                 let full = Rect::new(tab.x, tab.y, ghost.width, tab.h);
                 draw_tab_fill(frame, p, full, true, false, clip);
             }
-            let icon = (tab.x + 10.0, icon_center_y(app, tab, app.fonts.ui));
+            let icon = (
+                tab.x
+                    + if app.config.ui_tab_close_left == Some(true) {
+                        32.0
+                    } else {
+                        10.0
+                    },
+                icon_center_y(app, tab, app.fonts.ui),
+            );
             let text_x = if ghost.log {
                 let c = (icon.0 + icons::FILE_WIDTH / 2.0, icon.1);
                 icons::git(frame, c, 1.0, p.accent, clip);
@@ -666,7 +674,15 @@ fn draw_tab(
     }
 
     // 图标按 `tab_icon_name` 取；日志标签绘制 Git 的图标。
-    let icon = (tab.x + 10.0, icon_center_y(app, tab, app.fonts.ui));
+    let icon = (
+        tab.x
+            + if app.config.ui_tab_close_left == Some(true) {
+                32.0
+            } else {
+                10.0
+            },
+        icon_center_y(app, tab, app.fonts.ui),
+    );
     let cx = if doc.log.is_some() {
         let c = (icon.0 + icons::FILE_WIDTH / 2.0, icon.1);
         // 实色的强调色，与文件标签的彩色图标同样醒目。
@@ -688,9 +704,19 @@ fn draw_tab(
     } else {
         p.text_muted
     };
-    let close = tab_close(tab);
+    let close = tab_close(tab, app.config.ui_tab_close_left == Some(true));
     if let Some((_, field)) = rename.as_mut().filter(|(id, _)| *id == doc.id) {
-        let field_rect = Rect::new(cx, tab.y + 2.0, (close.x - 4.0 - cx).max(0.0), tab.h - 4.0);
+        let field_rect = Rect::new(
+            cx,
+            tab.y + 2.0,
+            (if app.config.ui_tab_close_left == Some(true) {
+                tab.right() - 6.0
+            } else {
+                close.x - 4.0
+            } - cx)
+                .max(0.0),
+            tab.h - 4.0,
+        );
         *rename_rect = Some(field_rect.intersect(view));
         let focused = app.focus == crate::app::Focus::TabRename;
         *rename_caret = frame.within(view, |frame| {
@@ -781,10 +807,15 @@ pub(in crate::view) fn draw_tab_fill(
     }
 }
 
-/// 标签的关闭按钮：固定在标签右端，所有标签的关闭按钮位置一致。
-pub(in crate::view) fn tab_close(tab: Rect) -> Rect {
+/// Return the close button rectangle on the selected side of the tab.
+pub(in crate::view) fn tab_close(tab: Rect, left: bool) -> Rect {
     let y = tab.y + (tab.h - 16.0) / 2.0;
-    Rect::new(tab.right() - 6.0 - 16.0, y, 16.0, 16.0)
+    let x = if left {
+        tab.x + 6.0
+    } else {
+        tab.right() - 6.0 - 16.0
+    };
+    Rect::new(x, y, 16.0, 16.0)
 }
 
 /// 绘制关闭按钮；`on` 为真（鼠标在按钮上）时垫一个圆底。
@@ -839,5 +870,12 @@ mod tests {
             tab_display_names(&many),
             ["untitled-1", "hello world", "untitled-2"]
         );
+    }
+
+    #[test]
+    fn tab_close_follows_the_selected_side() {
+        let tab = Rect::new(100.0, 10.0, 140.0, 28.0);
+        assert_eq!(tab_close(tab, true).x, 106.0);
+        assert_eq!(tab_close(tab, false).right(), 234.0);
     }
 }
