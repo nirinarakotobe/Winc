@@ -1,0 +1,4 @@
+interface:
+  display_name: "Winc Maintenance"
+  short_description: "Prepare and verify a Winc update"
+  default_prompt: "Use $winc-maintenance to check the next stable Winc release."
