@@ -96,16 +96,17 @@ struct Shed {
     links: Box<[(Arc<str>, f32, f32)]>,
 }
 
-/// 比显示区域宽的表格：表格的各项按自然宽度排版，绘制时横向平移、裁剪到显示区域内。
+/// 比显示区域宽的表格或未折行的代码块：其中的项按自然宽度排版，绘制时横向平移、裁剪到显示区域内。
 #[derive(Debug, Clone)]
 pub struct Scroller {
-    /// 属于该表格的项（[`LaidBlock::items`] 的序号）。
+    /// 属于该可滚动区域的项（[`LaidBlock::items`] 的序号）。
     pub items: std::ops::Range<u32>,
-    /// 显示表格的区域（块里的坐标）：正文一栏及两侧可占用的留白（见 [`Cx::bleed`]），
-    /// 高度含表格下方的滚动条。
+    /// 显示区域（块里的坐标）：高度含下方的滚动条。
     pub rect: Rect,
-    /// 表格的总宽度（逻辑像素）。
+    /// 内容的总宽度（逻辑像素）。
     pub content: f32,
+    /// 左右渐隐使用的底色；`None` 时使用编辑区底色（表格），代码块传入代码块底色。
+    pub bg: Option<Color>,
 }
 
 impl Scroller {
@@ -690,6 +691,8 @@ pub struct Cx<'a, 'f> {
     pub preedit: bool,
     /// 代码块是否在左侧显示从 1 起的行号。
     pub line_numbers: bool,
+    /// 代码块是否自动换行；为 `false` 时按自然宽度排版并启用横向滚动。
+    pub code_wrap: bool,
     /// mermaid 图的高度上限（逻辑像素），不限时为无穷大。
     pub tall: f32,
     /// 当前顶层块是文中第几个内容相同的块（从 0 起），见 `Cx::toggle_id`。
@@ -775,6 +778,8 @@ pub struct Raw {
     pub kind: RawKind,
     /// 输入法正在组合的文字（仅限正文），排入光标所在的行，见 `reveal`。
     pub preedit: Option<Arc<str>>,
+    /// 文档中的链接引用定义，用于单段实时重排时解析引用式链接与图片。
+    pub link_defs: Option<Arc<str>>,
 }
 
 /// 显示原文的叶子块的种类。
@@ -812,6 +817,7 @@ impl Raw {
             caret,
             kind: RawKind::Plain,
             preedit,
+            link_defs: None,
         };
         raw.kind = if prose { RawKind::Prose } else { raw.guess() };
         raw
@@ -856,20 +862,37 @@ enum RawState {
     Rule,
 }
 
+/// 统计 `prefix` 中包含的引用层级数（`>` 的个数）。
+fn quote_depth(prefix: &str) -> usize {
+    prefix.bytes().filter(|&b| b == b'>').count()
+}
+
 /// `line` 是否为代码块或公式的围栏（三个以上的反引号或波浪号，或 `$$`）。
 fn is_fence(line: &str) -> bool {
     let line = line.trim();
     ["```", "~~~", "$$"].iter().any(|f| line.starts_with(f))
 }
 
-/// 返回围栏代码块原文 `text` 中两行围栏之间的代码；还没有结尾围栏时到末尾为止。
-fn fenced_code(text: &str) -> &str {
+/// 返回围栏代码块原文 `text` 中两行围栏之间的纯代码；`depth > 0` 时剥离续行上对应层数的
+/// 外层引用前缀 `> `，还没有结尾围栏时到末尾为止。
+fn fenced_code_in(text: &str, depth: usize) -> std::borrow::Cow<'_, str> {
     let body = text.split_once('\n').map_or("", |(_, body)| body);
-    match body.rsplit_once('\n') {
-        Some((code, last)) if is_fence(last) => code,
-        None if is_fence(body) => "",
-        _ => body,
+    if depth == 0 {
+        let code = match body.rsplit_once('\n') {
+            Some((code, last)) if is_fence(last) => code,
+            None if is_fence(body) => "",
+            _ => body,
+        };
+        return std::borrow::Cow::Borrowed(code);
     }
+    let mut lines: Vec<&str> = body
+        .split('\n')
+        .map(|line| &line[winc_preview::markdown::cells::strip_quote_prefix(line, depth).0..])
+        .collect();
+    if lines.last().is_some_and(|last| is_fence(last)) {
+        lines.pop();
+    }
+    std::borrow::Cow::Owned(lines.join("\n"))
 }
 
 /// 返回光标位于叶子块内容之后的空行上时需要排版的空行（原文起点，相对顶层块）。
@@ -903,7 +926,12 @@ fn reveal(raw: &Raw) -> (Block, Vec<usize>, bool) {
     let blanks = blanks(raw);
     let at = (caret <= content).then_some(caret);
     let preedit = raw.preedit.as_deref().filter(|_| at.is_some());
-    let mut block = winc_preview::markdown::reveal::reveal(&text[..content], at, preedit);
+    let mut block = winc_preview::markdown::reveal::reveal_with_defs(
+        &text[..content],
+        at,
+        preedit,
+        raw.link_defs.as_deref().unwrap_or(""),
+    );
     if let Block::Paragraph(inline) | Block::Heading(_, inline) = &mut block {
         inline.source = raw.leaf.start;
     }
@@ -1043,7 +1071,18 @@ impl Cx<'_, '_> {
                 let diagram = (lang == "mermaid")
                     .then(|| self.diagram(text, x, y, width, env, &mut out.items))
                     .flatten();
-                diagram.unwrap_or_else(|| self.code(lang, text, map, x, y, width, &mut out.items))
+                diagram.unwrap_or_else(|| {
+                    self.code(
+                        lang,
+                        text,
+                        map,
+                        x,
+                        y,
+                        width,
+                        &mut out.items,
+                        &mut out.scrolls,
+                    )
+                })
             }
             Block::Quote(alert, blocks) => self.quote(*alert, blocks, x, y, width, env, out),
             Block::List(start, items) => self.list(*start, items, x, y, width, env, out),
@@ -1350,3 +1389,17 @@ impl Cx<'_, '_> {
 }
 
 pub(crate) use winc_preview::markdown::slug;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fenced_code_strips_blockquote_prefix_only_at_container_depth() {
+        let quoted = "```rust\n> let x = 1;\n> println!(\"{x}\");\n> ```";
+        assert_eq!(fenced_code_in(quoted, 1), "let x = 1;\nprintln!(\"{x}\");");
+        // 顶层代码块内以 `> ` 开头的文本不应被误剥离。
+        let top_level = "```txt\n> literal line\n```";
+        assert_eq!(fenced_code_in(top_level, 0), "> literal line");
+    }
+}

@@ -93,6 +93,12 @@ impl App {
                 ViewFonts::of(&self.config).terminal,
                 Config::EDITOR_SIZE_RANGE,
             ),
+            Setting::TerminalLineHeight => (
+                self.config
+                    .terminal_line_height
+                    .unwrap_or(LINE_HEIGHT_RATIO),
+                Config::LINE_HEIGHT_RANGE,
+            ),
             Setting::TerminalFontWeight => (
                 f32::from(terminal_font_weight(&self.config)),
                 Config::FONT_WEIGHT_RANGE,
@@ -127,7 +133,7 @@ impl App {
         };
 
         let text = match setting {
-            Setting::EditorLineHeight => line_height_text(value),
+            Setting::EditorLineHeight | Setting::TerminalLineHeight => line_height_text(value),
             Setting::MaxTabs if value == 0.0 => t!("settings-max-tabs-unlimited").to_owned(),
             _ => format!("{value:.0}"),
         };
@@ -186,6 +192,14 @@ impl App {
                 self.config.terminal_size = Some(step(current, up, Config::EDITOR_SIZE_RANGE));
                 self.apply_font_sizes();
             }
+            Setting::TerminalLineHeight => {
+                let current = self
+                    .config
+                    .terminal_line_height
+                    .unwrap_or(LINE_HEIGHT_RATIO);
+                self.config.terminal_line_height = Some(step_line_height(current, up));
+                self.apply_font_sizes();
+            }
             Setting::MarkdownSize => {
                 use crate::app::preview::markdown::laid::{body_size, scaled_body_size};
                 // 调回随编辑区变化的字号时清除设置，之后继续随编辑区字号变化。
@@ -198,6 +212,9 @@ impl App {
                 let next = step(current as f32, up, Config::TAB_WIDTH_RANGE) as usize;
                 self.config.tab_width = Some(next);
                 self.editor.tab_width = next;
+                self.editor
+                    .set_indent_defaults(self.config.insert_spaces, self.config.tab_width);
+                self.refresh_language_defaults();
                 self.ensure_caret_visible();
             }
             Setting::MaxTabs => {

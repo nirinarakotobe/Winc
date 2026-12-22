@@ -12,6 +12,14 @@ use super::*;
 /// 一侧需要换上的内容：文档的（标识，版本号）和它的文本。
 type SideUpdate = Option<((DocumentId, u64), Rope)>;
 
+/// 磁盘重新读取的结果，以及需要换掉这份内存快照的比较标签。
+pub(in crate::app) struct ClosedCompareSide {
+    path: PathBuf,
+    version: (DocumentId, u64),
+    tabs: Vec<(DocumentId, usize)>,
+    text: Result<Rope, String>,
+}
+
 /// 比较标签中复制改动的状态。
 #[derive(Default)]
 pub(in crate::app) struct Transfers {
@@ -32,6 +40,8 @@ struct CopyStep {
     document: DocumentId,
     /// 这一步完成后文档的版本号；文档之后另有修改时不再经比较标签撤销或重做。
     revision: u64,
+    /// 这一步开始前文档的版本号；与前一步的 `revision` 相同时两步之间没有其他修改。
+    base: u64,
 }
 
 /// 等待目标文档读入时保留的复制操作。
@@ -67,10 +77,98 @@ pub(crate) struct PairRediffed {
 }
 
 impl App {
+    /// 关闭文件后，比较改用磁盘内容，包括放弃了尚未保存的修改时。
+    pub(in crate::app) fn refresh_closed_compare_side(&mut self, doc: &Document) {
+        let Some(path) = doc.path.as_ref() else {
+            return;
+        };
+        let version = (doc.id, doc.revision);
+        let mut tabs = Vec::new();
+        for tab in &mut self.editor.documents {
+            let Some(pair) = tab
+                .diff
+                .as_deref_mut()
+                .and_then(|view| view.file_pair.as_mut())
+            else {
+                continue;
+            };
+            if let Some(side) = pair.paths.iter().position(|file| file == path) {
+                // 使在途的内存比较结果作废，并据此识别本次关闭。
+                pair.versions[side] = Some(version);
+                tabs.push((tab.id, side));
+            }
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        let path = path.clone();
+        let encoding = doc.encoding;
+        let sender = self.disk.compares.closed.0.clone();
+        self.spawn_then(UserEvent::FilesCompared, move || {
+            let text = winc_editor::saved_text(&path, encoding)
+                .map(|text| Rope::from_str(&text))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(ClosedCompareSide {
+                path,
+                version,
+                tabs,
+                text,
+            });
+        });
+    }
+
+    /// 只更新仍在等待同一次关闭结果的比较。重新打开的文档由通常的同步路径处理。
+    pub(in crate::app) fn poll_closed_compare_sides(&mut self) {
+        while let Ok(done) = self.disk.compares.closed.1.try_recv() {
+            if self.file_compare_document(&done.path).is_some() {
+                continue;
+            }
+            let mut updated = false;
+            for (id, side) in done.tabs {
+                let Some(view) = self
+                    .editor
+                    .document_mut(id)
+                    .and_then(|doc| doc.diff.as_deref_mut())
+                else {
+                    continue;
+                };
+                let Some(pair) = &mut view.file_pair else {
+                    continue;
+                };
+                if pair.paths[side] != done.path || pair.versions[side] != Some(done.version) {
+                    continue;
+                }
+                pair.versions[side] = None;
+                if view.editing == Some(side) {
+                    view.editing = None;
+                }
+                let text = done.text.as_ref().cloned().unwrap_or_default();
+                if view.side(side).text != text {
+                    view.read_selection = None;
+                    if side == LEFT {
+                        view.set_old_text(text);
+                    } else {
+                        view.set_new_text(text);
+                    }
+                }
+                view.side_mut(side).missing = done.text.is_err();
+                updated = true;
+            }
+            if updated {
+                self.hits.diff.clear();
+                self.clamp_scroll();
+                self.request_redraw();
+                if let Err(error) = done.text {
+                    self.notify(NoticeKind::Warning, error);
+                }
+            }
+        }
+    }
+
     /// 返回路径为 `path`、已读入文本的文档；文件比较的一侧跟随它显示。
     ///
     /// 逐个比较已打开文档的路径，不访问磁盘。
-    pub(in crate::app) fn file_compare_document(&self, path: &Path) -> Option<&Document> {
+    pub(crate) fn file_compare_document(&self, path: &Path) -> Option<&Document> {
         self.editor
             .documents
             .iter()
@@ -158,7 +256,12 @@ impl App {
                     pair.versions[side] = Some(*version);
                 }
             }
-            view.read_selection = None;
+            if view
+                .read_selection
+                .is_some_and(|read| done.sides[read.side].is_some())
+            {
+                view.read_selection = None;
+            }
             let [old, new] = done.sides.map(|update| update.map(|(_, text)| text));
             view.apply_sides(old, new, done.compared);
             self.clamp_scroll();
@@ -179,8 +282,17 @@ impl App {
         let doc = self.editor.active()?;
         let view = doc.diff.as_deref()?;
         view.file_pair.as_ref()?;
-        if let Some((side, pos)) = view.read_caret() {
-            let line = view.side(side).text.char_to_line(pos);
+        if let Some((side, line)) = view
+            .editing
+            .and_then(|side| {
+                let doc = self.diff_editing_doc(view)?;
+                Some((side, doc.text().line_of(doc.selection.head)))
+            })
+            .or_else(|| {
+                view.read_caret()
+                    .map(|(side, pos)| (side, view.side(side).text.char_to_line(pos)))
+            })
+        {
             return view.hunks.iter().position(|hunk| {
                 let range = if side == LEFT { &hunk.old } else { &hunk.new };
                 range.contains(&line) || (range.is_empty() && range.start == line)
@@ -210,9 +322,18 @@ impl App {
         let Some(view) = doc.diff.as_deref() else {
             return;
         };
+        if view.old.missing || view.new.missing {
+            return;
+        }
         let (Some(pair), Some(hunk)) = (&view.file_pair, view.hunks.get(hunk)) else {
             return;
         };
+        if [LEFT, RIGHT].into_iter().any(|side| {
+            pair.versions[side].is_some() && self.file_compare_document(&pair.paths[side]).is_none()
+        }) {
+            self.flash(t!("editor-compare-changed"));
+            return;
+        }
         let ranges = [&hunk.old, &hunk.new];
         let from = 1 - to;
         let shown = [view.old.text.clone(), view.new.text.clone()];
@@ -221,8 +342,9 @@ impl App {
             .flat_map(|line| shown[from].line(line).chunks())
             .collect::<String>();
         let (tab, paths, lines) = (doc.id, pair.paths.clone(), ranges[to].clone());
-        let opened = self.file_compare_document(&paths[to]).is_none();
-        let destination = self.editor.open_pending(&paths[to]);
+        let count = self.editor.documents.len();
+        let destination = self.editor.open_document_pending(&paths[to]);
+        let opened = self.editor.documents.len() > count;
         let doc = &self.editor.documents[destination];
         self.disk.compares.transfers.pending = Some(Transfer {
             tab,
@@ -273,8 +395,8 @@ impl App {
             None
         };
         if let Some(reason) = refused {
-            let close = transfer.opened && !doc.is_dirty();
-            // 先按读入的内容刷新比较，再关掉为这次复制打开、没有修改的文件，不留下多出来的标签。
+            let close = transfer.opened && !doc.is_dirty() && !self.editor.has_tab(doc.id);
+            // 先按读入的内容刷新，再释放为这次复制加载的文档。
             self.sync_file_pair_now(transfer.tab);
             if close {
                 self.close_documents(&[transfer.destination]);
@@ -284,7 +406,11 @@ impl App {
         }
         let doc = &mut self.editor.documents[destination];
         let inserted = with_line_ending(&transfer.inserted, doc.line_ending.as_str());
+        let base = doc.revision;
         if let Err(reason) = replace_lines(doc, transfer.lines, inserted.into_owned()) {
+            if transfer.opened && !self.editor.has_tab(transfer.destination) {
+                self.close_documents(&[transfer.destination]);
+            }
             self.flash(reason);
             return;
         }
@@ -292,11 +418,20 @@ impl App {
             tab: transfer.tab,
             document: transfer.destination,
             revision: doc.revision,
+            base,
         };
+        let pos = doc.selection.head.min(doc.text().end_pos());
         let transfers = &mut self.disk.compares.transfers;
         transfers.undo.push(step);
         transfers.redo.retain(|s| s.tab != step.tab);
         self.sync_file_pair(index, true);
+        if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
+            view.editing = None;
+            view.read_selection = Some(ReadSelection {
+                side: transfer.to,
+                range: (pos, pos),
+            });
+        }
         self.hits.diff.clear();
         self.clamp_scroll();
         self.request_redraw();
@@ -331,13 +466,39 @@ impl App {
         }
         let (page, tab_width) = (self.page_lines(), self.editor.active_tab_width());
         let doc = &mut self.editor.documents[index];
+        let before = doc.revision;
         let command = if redo { Command::Redo } else { Command::Undo };
         doc.execute(command, page, tab_width);
+        let after = doc.revision;
+        let transfers = &mut self.disk.compares.transfers;
+        if after == before {
+            let steps = if redo {
+                &mut transfers.redo
+            } else {
+                &mut transfers.undo
+            };
+            steps.insert(at, step);
+            return;
+        }
+        // 撤销、重做同样使版本号增加：前一步与这一步之间没有其他修改时，文档已回到前一步完成后
+        // 的内容，前一步改用当前的版本号，以便连续撤销或重做。
+        let remaining = if redo {
+            &mut transfers.redo
+        } else {
+            &mut transfers.undo
+        };
+        if let Some(prev) = remaining
+            .iter_mut()
+            .rfind(|s| s.tab == tab && s.document == step.document)
+            .filter(|s| s.revision == step.base)
+        {
+            prev.revision = after;
+        }
         let done = CopyStep {
-            revision: doc.revision,
+            revision: after,
+            base: before,
             ..step
         };
-        let transfers = &mut self.disk.compares.transfers;
         (if redo {
             &mut transfers.undo
         } else {
@@ -365,8 +526,10 @@ fn update_in_place(view: &mut DiffView, updates: [SideUpdate; 2]) {
             continue;
         };
         view.file_pair.as_mut().unwrap().versions[side] = Some(version);
-        if view.side(side).text != text {
-            view.read_selection = None;
+        if view.side(side).text != text || view.side(side).missing {
+            if view.read_selection.is_some_and(|read| read.side == side) {
+                view.read_selection = None;
+            }
             if side == LEFT {
                 view.set_old_text(text);
             } else {

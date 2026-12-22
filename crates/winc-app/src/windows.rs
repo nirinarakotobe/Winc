@@ -1,7 +1,7 @@
-//! Windows 上交由系统的操作，读取的系统设置，任务栏的跳转列表，在文件管理器中显示文件，
-//! 文件对话框的拥有者，按屏幕刷新绘制动画的显示链接，启动时的窗口遮蔽，拖过缩放比例不同的
-//! 显示器时窗口的位置，读剪贴板中的图片，以及文件拖进拖出时的鼠标位置、鼠标下的窗口和
-//! 系统拖放。
+//! Windows 上交由系统的操作，读取的系统设置，系统的深浅色外观，任务栏的跳转列表，快捷方式的图标，
+//! 在文件管理器中显示文件，文件对话框的拥有者，按屏幕刷新绘制动画的显示链接，启动时的窗口遮蔽，
+//! 拖过缩放比例不同的显示器时窗口的位置，读剪贴板中的图片，以及文件拖进拖出时的放下目标、鼠标位置、
+//! 鼠标下的窗口和系统拖放。
 
 mod browser;
 // 测试不访问系统剪贴板（`Clipboard` 在测试中用自己保存的内容）。
@@ -15,9 +15,13 @@ mod dpi;
 #[cfg_attr(test, allow(dead_code))]
 mod drag;
 mod file_dialog;
+mod file_drop;
 mod jump_list;
 mod pointer;
 mod reveal;
+mod shortcut_icon;
+mod taskbar;
+mod theme;
 mod touch;
 
 pub(crate) use browser::open_in_browser;
@@ -31,9 +35,12 @@ pub use drag::drag_files;
 pub use file_dialog::{
     DialogOwner, begin_file_dialog, raise_file_dialog, restore_after_file_dialog, run_file_dialog,
 };
+pub use file_drop::{FileDrag, FileDrop};
 pub use jump_list::sync_jump_list;
 pub use pointer::{mouse_location, topmost_at_cursor};
 pub use reveal::reveal_in_file_manager;
+pub use shortcut_icon::sync_shortcut_icon;
+pub use theme::system_theme;
 pub use touch::{WindowHitTest, WindowInput};
 
 use std::io;
@@ -42,11 +49,58 @@ use std::path::Path;
 
 use windows_sys::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-    SHFILEOPSTRUCTW, SHFileOperationW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SetCurrentProcessExplicitAppUserModelID,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+    FE_FONTSMOOTHINGCLEARTYPE, FE_FONTSMOOTHINGORIENTATIONBGR, FE_FONTSMOOTHINGORIENTATIONRGB,
+    FE_FONTSMOOTHINGSTANDARD, SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGORIENTATION,
+    SPI_GETFONTSMOOTHINGTYPE, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
+    SystemParametersInfoW,
 };
+use windows_sys::w;
+
+/// 本应用在 Windows 任务栏与快捷方式中使用的显式应用用户模型标识（AppUserModelID）。
+///
+/// 显式声明后，无论从 Scoop 联接目录（`current\winc.exe`）、版本目录、文件关联还是右键菜单启动，
+/// 任务栏都会把运行中的窗口归并到同一个固定图标下，而不会按进程路径拆出第二个图标。
+pub const APP_USER_MODEL_ID: &str = "DEEIX.Winc";
+
+/// 为当前进程设置显式 AppUserModelID，必须在创建任何窗口之前调用。
+#[allow(unsafe_code)] // SetCurrentProcessExplicitAppUserModelID
+pub fn set_app_user_model_id() {
+    // SAFETY: `w!("DEEIX.Winc")` 是静态以 NUL 结尾的 UTF-16 字符串，在整个进程生命周期内有效。
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("DEEIX.Winc"));
+    }
+}
+
+/// 读取 Windows 系统的字体平滑与 `ClearType` 子像素排列设置。
+#[allow(unsafe_code)] // SystemParametersInfoW
+pub(crate) fn desktop_text_settings() -> cpui_render::DesktopTextSettings {
+    let mut smoothing: i32 = 0;
+    // SAFETY: `SPI_GETFONTSMOOTHING` 向 `pvparam` 写入一个 `BOOL`（`i32`），`smoothing` 在调用期间有效。
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0, (&raw mut smoothing).cast(), 0) };
+    if ok == 0 {
+        return cpui_render::DesktopTextSettings::default();
+    }
+    let read_u32 = |action, default| {
+        let mut value: u32 = default;
+        // SAFETY: `SPI_GETFONTSMOOTHINGTYPE`/`ORIENTATION` 向 `pvparam` 写入一个 `u32`。
+        let ok = unsafe { SystemParametersInfoW(action, 0, (&raw mut value).cast(), 0) };
+        if ok != 0 { value } else { default }
+    };
+    let kind = read_u32(SPI_GETFONTSMOOTHINGTYPE, FE_FONTSMOOTHINGSTANDARD);
+    let orientation = read_u32(
+        SPI_GETFONTSMOOTHINGORIENTATION,
+        FE_FONTSMOOTHINGORIENTATIONRGB,
+    );
+    crate::app::windows_desktop_text_settings(
+        smoothing != 0,
+        kind == FE_FONTSMOOTHINGCLEARTYPE,
+        orientation == FE_FONTSMOOTHINGORIENTATIONBGR,
+    )
+}
 
 /// 系统设置中鼠标滚轮一格滚动的行数（竖直）和字符数（横向）。
 ///
@@ -279,7 +333,7 @@ pub fn normal_position(window: &winit::window::Window) -> Option<(f64, f64)> {
 
 /// 读取显示器 `monitor` 的范围和可用区域；读取失败时返回 `None`。
 #[allow(unsafe_code)] // GetMonitorInfoW
-fn monitor_info(
+pub(super) fn monitor_info(
     monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
 ) -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO> {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
@@ -288,4 +342,21 @@ fn monitor_info(
     info.cbSize = size_of::<MONITORINFO>() as u32;
     // SAFETY: `info` 是可写的栈变量，`cbSize` 已按结构体大小填写；句柄无效时调用失败并返回 0。
     (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+/// 以退出码 `code` 立即结束当前进程，不运行各 DLL 的 `DLL_PROCESS_DETACH` 回调。
+///
+/// 调用前必须已完成本进程全部清理（写回状态、释放窗口与后台线程、刷出标准输出与错误输出）。
+/// 用于绕过 Windows 10 上部分显卡驱动在 `Windows.Data.Pdf` 使用后于 `ExitProcess` 卸载 DLL
+/// 时触发的访问冲突。
+#[allow(unsafe_code)] // GetCurrentProcess、TerminateProcess
+pub fn terminate_process(code: u32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: `GetCurrentProcess` 返回当前进程的伪句柄，无需关闭；`TerminateProcess` 立即以
+    // `code` 结束当前进程，调用方保证已完成所有需要落盘和刷出的清理。
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), code);
+    }
+    // `TerminateProcess` 结束当前进程后不会返回；兜底满足发散返回类型。
+    std::process::exit(i32::try_from(code).unwrap_or(1))
 }

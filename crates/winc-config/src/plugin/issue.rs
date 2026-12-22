@@ -280,6 +280,7 @@ fn entry_name(field: &str, item: &Json) -> Option<String> {
         "commands" | "dialogs" => "id",
         "languages" if object.contains_key("id") => "id",
         "languages" | "languageServers" | "formatters" | "fixers" => "language",
+        "debuggers" => "type",
         "settings" | "inputs" | "keybindings" => "key",
         "snippets" => "path",
         "requires" => "program",
@@ -442,6 +443,8 @@ pub(crate) enum Reason {
     Uncovered(String),
     /// 命令行不是单个程序调用，只有 `process` 权限能覆盖。
     UncoveredLine,
+    /// 调试适配器只能由 `process` 权限覆盖。
+    UncoveredDebugger,
     /// 交给 shell 的命令启动的程序只有限定参数的权限，它只覆盖 `"shell": false` 的命令。
     InvocationOnlyDirect(String),
     /// 直接启动的程序只有限定参数的权限，参数开头与它要求的不同，另附要求的参数。
@@ -456,6 +459,8 @@ pub(crate) enum Reason {
     PluginDirField,
     /// 没有 `process` 权限的命令设置了改变程序查找或加载的环境变量。
     LookupEnv(String),
+    /// 环境变量名以 Winc 保留的 `WINC_` 开头。
+    ReservedEnv(String),
     /// 引用的问题模式名称未定义，另附可用的名称。
     UnknownPattern(String, String),
     /// 引用的命名问题模式本身有问题。
@@ -510,8 +515,12 @@ pub(crate) enum Reason {
     NotBuiltInLanguage(String),
     /// 执行目标的写法无效。
     BadTarget(String),
+    /// 快捷键的步骤只能使用编辑器命令或片段。
+    StepTarget(String),
     /// 目标既不是内置命令，也不是本插件的命令。
     UnknownCommand(String),
+    /// `install` 不是本插件的命令。
+    UnknownInstall(String),
     /// 目标不是本插件的对话框。
     UnknownDialog(String),
     /// 不含点号的目标既是内置命令的名称，也是本插件的命令，运行的是本插件的命令。
@@ -967,6 +976,7 @@ impl Reason {
                 }
             }
             Self::UncoveredLine => t!("config-plugin-uncovered-line", key = key),
+            Self::UncoveredDebugger => t!("config-plugin-uncovered-debugger", key = key),
             Self::InvocationOnlyDirect(program) => t!(
                 "config-plugin-invocation-shell",
                 key = key,
@@ -1061,6 +1071,13 @@ impl Reason {
             Self::LookupEnv(name) => {
                 t!("config-plugin-lookup-env", key = key, value = quoted(name))
             }
+            Self::ReservedEnv(name) => {
+                t!(
+                    "config-plugin-reserved-env",
+                    key = key,
+                    value = quoted(name)
+                )
+            }
             Self::PermissionVariable(value) => t!(
                 "config-plugin-permission-variable",
                 key = key,
@@ -1122,9 +1139,23 @@ impl Reason {
             Self::BadTarget(value) => {
                 t!("config-plugin-bad-target", key = key, value = quoted(value))
             }
+            Self::StepTarget(value) => {
+                t!(
+                    "config-plugin-step-target",
+                    key = key,
+                    value = quoted(value)
+                )
+            }
             Self::UnknownCommand(value) => {
                 t!(
                     "config-plugin-unknown-command",
+                    key = key,
+                    value = quoted(value)
+                )
+            }
+            Self::UnknownInstall(value) => {
+                t!(
+                    "config-plugin-unknown-install",
                     key = key,
                     value = quoted(value)
                 )

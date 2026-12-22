@@ -30,8 +30,9 @@ pub(super) mod symbols;
 
 /// 编辑区跨帧复用的缓存和待采用的计算结果。
 pub(crate) struct EditorCaches {
-    /// 粘滞滚动的计算缓存：钉住的行未变化时不重新计算。
-    pub(in crate::app) sticky_cache: Option<editor::sticky::StickyCache>,
+    /// 粘滞滚动的计算缓存（按窗格分存）：钉住的行未变化时不重新计算，分栏时不互相覆盖。
+    pub(in crate::app) sticky_cache:
+        std::collections::HashMap<winc_editor::panes::PaneId, editor::sticky::StickyCache>,
     /// 已完成、待采用的大文件断行结果（见 [`App::poll_wraps`]）。
     pub(in crate::app) wraps: Arc<Mutex<Vec<(DocumentId, winc_editor::WrapResult)>>>,
     /// 与剪贴板、已保存的版本比较的后台结果（见 [`App::poll_compares`]）。
@@ -46,8 +47,9 @@ pub(crate) struct EditorCaches {
     pub(crate) ruler_cache: Option<crate::view::RulerCache>,
     /// 高亮状态是否尚未推算到可见区域，或括号对尚未分析完；为真时需要再绘制一帧。
     pub highlight_pending: bool,
-    /// 光标旁括号的配对结果缓存。
-    pub brace_cache: Option<(BraceKey, Option<(usize, usize)>)>,
+    /// 光标旁括号的配对结果缓存（按窗格分存）。
+    pub brace_cache:
+        std::collections::HashMap<winc_editor::panes::PaneId, (BraceKey, Option<(usize, usize)>)>,
 }
 
 /// 编辑区顶部的输入条：查找条与跳转条。
@@ -75,11 +77,16 @@ pub enum PromptKind {
     /// 储藏改动的说明（可为空）。
     Stash,
     /// 储藏这些文件的更改时输入说明。
-    StashFiles(Vec<PathBuf>),
-    /// 新 Git 标签的名称；`at` 为标签指向的提交（完整的提交号）。
-    NewTag { at: String },
+    StashFiles { root: PathBuf, paths: Vec<PathBuf> },
     /// 分支的新名称；`old` 为当前名称。
     RenameBranch { old: String },
+    /// 新建自定义变更列表的名称；`move_paths` 非空时创建后立即将这些文件移入新列表。
+    NewChangelist {
+        root: PathBuf,
+        move_paths: Vec<PathBuf>,
+    },
+    /// 重命名自定义变更列表。
+    RenameChangelist { root: PathBuf, id: u32 },
     /// Vim 模式下查找的模式；`forward` 为真时向后文查找。
     VimSearch { forward: bool },
     /// Vim 模式的命令行。
@@ -96,7 +103,11 @@ impl PromptKind {
     pub fn takes_text(&self) -> bool {
         matches!(
             self,
-            Self::Stash | Self::StashFiles(_) | Self::NewTag { .. } | Self::RenameBranch { .. }
+            Self::Stash
+                | Self::StashFiles { .. }
+                | Self::RenameBranch { .. }
+                | Self::NewChangelist { .. }
+                | Self::RenameChangelist { .. }
         )
     }
 }

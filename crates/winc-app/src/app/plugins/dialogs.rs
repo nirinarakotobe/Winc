@@ -21,12 +21,12 @@ use super::interface::{Conditions, OwnedPluginTarget, PluginTarget, add_patterns
 use super::platforms::matches_platform;
 use super::secrets;
 use super::*;
-use crate::keymap::Action;
-use crate::layout::{
+use winc_keymap::Action;
+use winc_layout::{
     PluginInputFooterSpec, PluginInputGroupSpec, PluginInputLayout, PluginInputPart,
     PluginInputRowSpec,
 };
-use crate::theme::{DIALOG_BUTTON_PAD, DIALOG_BUTTON_W};
+use winc_theme::{DIALOG_BUTTON_PAD, DIALOG_BUTTON_W};
 
 /// 对话框命令按钮解析后的执行目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,7 +699,11 @@ impl App {
         }
     }
 
-    fn dialog_command_index(&self, id: &str, at: PluginTarget<'_>) -> Option<usize> {
+    pub(in crate::app) fn dialog_command_index(
+        &self,
+        id: &str,
+        at: PluginTarget<'_>,
+    ) -> Option<usize> {
         let all = self.contributions()?;
         let context = self.plugin_command_context_at(at);
         all.command_ids

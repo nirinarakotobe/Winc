@@ -1,7 +1,6 @@
 //! 独立设置窗口与编辑窗口之间的交接。
 
 use super::{Recipient, SettingsTarget, Winc, WindowKey};
-use cpui_render::FontSystem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use winc_config::State;
@@ -33,19 +32,19 @@ pub enum EditorRequest {
     /// 打开可编辑的文件。
     OpenFile(PathBuf),
     /// 在只读标签中打开插件目录中的说明文件或更新日志。
-    PluginDoc(PathBuf, crate::layout::PluginDoc),
+    PluginDoc(PathBuf, winc_layout::PluginDoc),
     /// 打开只读的输出标签：标题、正文。
     Output(String, String),
     /// 打开插件的输出记录标签：插件标识、设置窗口中记录的正文。
     PluginLog(String, String),
     /// 打开全部版本的更新日志标签。
     ReleaseNotes,
-    /// 打开社区插件仓库的说明标签：仓库全名、主页地址。
-    CommunityReadme(String, String),
-    /// 打开社区插件仓库中各插件的介绍标签：仓库全名、主页地址。
-    CommunityOverview(String, String),
+    /// 打开市场中的插件或仓库说明，保留所选版本及语言。
+    CommunityReadme(crate::app::plugins::MarketDoc),
     /// 在阅读标签中显示已读入内存的更新日志：标题、正文。
     Changelog(String, Arc<str>),
+    /// 运行插件命令：命令的完整标识。
+    RunPluginCommand(String),
 }
 
 impl Winc {
@@ -194,7 +193,8 @@ impl Winc {
                 ))
             })
             .unwrap_or_default();
-        let fonts = match fonts.map_or_else(|| FontSystem::new(&font_set(&config)), Ok) {
+        let fonts = match fonts.map_or_else(|| crate::app::new_font_system(&font_set(&config)), Ok)
+        {
             Ok(fonts) => fonts,
             Err(e) => {
                 eprintln!("winc: 无法初始化设置窗口渲染：{e}");

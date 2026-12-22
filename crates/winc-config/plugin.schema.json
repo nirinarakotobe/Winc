@@ -10,6 +10,19 @@
       "description": "URL of this schema. Winc ignores the value.",
       "type": "string"
     },
+    "manifestVersion": {
+      "description": "Winc manifest format version.",
+      "const": 1
+    },
+    "type": {
+      "description": "Plugin type supported by this version of Winc.",
+      "const": "declarative"
+    },
+    "license": {
+      "description": "License declared by the plugin author.",
+      "type": "string",
+      "minLength": 1
+    },
     "id": {
       "description": "Plugin identifier: lowercase letters, digits, dots, hyphens and underscores, such as acme.zig.",
       "$ref": "#/$defs/identifier"
@@ -216,6 +229,10 @@
           "description": "https:// address of an install or help page. The notice and the plugin page offer it as a link that opens in the browser.",
           "type": "string",
           "pattern": "^https://[^\\s/?#@]+(?:[/?#]\\S*)?$"
+        },
+        "install": {
+          "description": "Id of a command of this plugin that installs the program. When the program is missing the notice and the plugin page offer an Install button that runs this command like any other command, with the same permissions and approval. After it exits with code 0 Winc looks the program up again.",
+          "$ref": "#/$defs/localIdentifier"
         }
       }
     },
@@ -244,6 +261,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/relativePath" }
         },
+        "localizations": {
+          "description": "Interface languages for Winc.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/localization" }
+        },
         "languages": {
           "description": "File types for existing languages, or new language definitions.",
           "type": "array",
@@ -270,6 +292,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/languageServer" }
         },
+        "debuggers": {
+          "description": "Debug adapters for the experimental debugger. A debug configuration selects one by its type.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/debugger" }
+        },
         "formatters": {
           "description": "Formatter commands that read the document on standard input.",
           "type": "array",
@@ -281,7 +308,7 @@
           "items": { "$ref": "#/$defs/tool" }
         },
         "snippets": {
-          "description": "Snippet files.",
+          "description": "Snippet files. The prefixes of each snippet are offered in the completion list while typing in a document of the snippet's language, and accepting one replaces the typed prefix with the expanded snippet. Every snippet can also be inserted with the Insert Snippet command.",
           "type": "array",
           "items": { "$ref": "#/$defs/snippetFile" }
         },
@@ -313,6 +340,26 @@
         }
       }
     },
+    "localization": {
+      "type": "object",
+      "required": ["id", "name", "path"],
+      "properties": {
+        "id": {
+          "description": "BCP 47 language tag, such as pt-BR. The built-in languages cannot be overridden.",
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "description": "Name of the language written in that language.",
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "description": "Fluent file (.ftl), or a folder that contains .ftl files, relative to the plugin folder.",
+          "$ref": "#/$defs/relativePath"
+        }
+      }
+    },
     "languageEntry": {
       "oneOf": [
         { "$ref": "#/$defs/languageFiles" },
@@ -341,6 +388,10 @@
         "editor": {
           "description": "Editor defaults for the language. User settings take precedence.",
           "$ref": "#/$defs/editor"
+        },
+        "folding": {
+          "description": "Code folding rules for the language.",
+          "$ref": "#/$defs/folding"
         }
       }
     },
@@ -372,6 +423,10 @@
         "editor": {
           "description": "Editor defaults for the language. User settings take precedence.",
           "$ref": "#/$defs/editor"
+        },
+        "folding": {
+          "description": "Code folding rules for the language.",
+          "$ref": "#/$defs/folding"
         },
         "grammar": {
           "description": "Grammar file relative to the plugin folder. Fields given here override the grammar. Not allowed together with extends.",
@@ -464,6 +519,17 @@
         }
       }
     },
+    "folding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "imports": {
+          "description": "Regular expression matched against each whole line. Adjacent matching lines, together with the blank lines, line comments and continuation lines between them, fold as one group.",
+          "type": "string",
+          "maxLength": 1024
+        }
+      }
+    },
     "languageServer": {
       "type": "object",
       "required": ["language", "command"],
@@ -471,7 +537,47 @@
         "language": { "$ref": "#/$defs/identifier" },
         "command": { "type": "string", "minLength": 1 },
         "args": { "$ref": "#/$defs/stringList" },
-        "env": { "type": "object", "additionalProperties": { "type": "string" } },
+        "env": {
+          "description": "Environment variables for the language server. Names that start with WINC_ are reserved for Winc.",
+          "$ref": "#/$defs/envVariables"
+        },
+        "platforms": { "$ref": "#/$defs/platforms" },
+        "localBin": { "$ref": "#/$defs/tool/properties/localBin" },
+        "when": { "$ref": "#/$defs/tool/properties/when" }
+      }
+    },
+    "debugger": {
+      "type": "object",
+      "required": ["type", "language", "command"],
+      "properties": {
+        "type": {
+          "description": "Value of type in a debug configuration.",
+          "type": "string",
+          "minLength": 1
+        },
+        "language": { "$ref": "#/$defs/identifier" },
+        "command": {
+          "description": "Command line that starts the debug adapter.",
+          "type": "string",
+          "minLength": 1
+        },
+        "args": { "$ref": "#/$defs/stringList" },
+        "env": {
+          "description": "Environment variables for the debug adapter. Names that start with WINC_ are reserved for Winc.",
+          "$ref": "#/$defs/envVariables"
+        },
+        "port": {
+          "description": "Connects to the port the adapter listens on. The adapter prints the port on standard output. By default messages go through standard input and output.",
+          "type": "boolean"
+        },
+        "arguments": {
+          "description": "Default launch arguments. A debug configuration overrides them by name.",
+          "type": "object"
+        },
+        "program": {
+          "description": "Launch argument program for debugging the current file without a configuration. It may contain ${file}, ${fileDirname} and ${workspaceFolder}.",
+          "type": "string"
+        },
         "platforms": { "$ref": "#/$defs/platforms" },
         "localBin": { "$ref": "#/$defs/tool/properties/localBin" },
         "when": { "$ref": "#/$defs/tool/properties/when" }
@@ -568,7 +674,7 @@
           "anyOf": [{ "const": "*" }, { "$ref": "#/$defs/identifier" }]
         },
         "path": {
-          "description": "Snippet file relative to the plugin folder.",
+          "description": "Snippet file relative to the plugin folder. It is a JSON object that maps a snippet name to an object with prefix (text or a list of texts), body (text or lines, with tab stops such as $1 and ${2:placeholder}), and optionally description and scope (a comma separated list of language identifiers that narrows the file language).",
           "$ref": "#/$defs/relativePath"
         }
       }
@@ -576,7 +682,11 @@
     "keybinding": {
       "type": "object",
       "required": ["key"],
-      "oneOf": [{ "required": ["command"] }, { "required": ["snippet"] }],
+      "oneOf": [
+        { "required": ["command"], "properties": { "snippet": false, "steps": false } },
+        { "required": ["snippet"], "properties": { "command": false, "steps": false } },
+        { "required": ["steps"], "properties": { "command": false, "snippet": false } }
+      ],
       "properties": {
         "command": {
           "description": "Command to run: a plugin command id, a Winc command, snippet:<plugin>.<name> or dialog:<plugin>.<dialog>.",
@@ -586,6 +696,12 @@
         "snippet": {
           "description": "Snippet body to insert, as text or as lines.",
           "anyOf": [{ "type": "string" }, { "$ref": "#/$defs/stringList" }]
+        },
+        "steps": {
+          "description": "Editor commands and snippets to run in order in the active editable document.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/keybindingStep" }
         },
         "language": {
           "description": "Language identifiers where the shortcut works.",
@@ -609,6 +725,22 @@
         }
       }
     },
+    "keybindingStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        { "required": ["command"], "properties": { "snippet": false } },
+        { "required": ["snippet"], "properties": { "command": false } }
+      ],
+      "properties": {
+        "command": {
+          "description": "A Winc editor command or snippet:<plugin>.<name>. Plugin commands and dialogs are not allowed.",
+          "type": "string",
+          "pattern": "^(?:[a-z][A-Za-z0-9_]*|snippet:[a-z0-9._-]*[a-z0-9_-]\\.[\\s\\S]+)$"
+        },
+        "snippet": { "$ref": "#/$defs/keybinding/properties/snippet" }
+      }
+    },
     "command": {
       "type": "object",
       "required": ["id", "title", "command", "in"],
@@ -622,7 +754,7 @@
           "$ref": "#/$defs/localized"
         },
         "command": {
-          "description": "Program and arguments. It may contain variables such as ${file:path}. With \"shell\": false it is a single program. Otherwise, while the line has variables, the rest cannot contain backslashes, backticks, #, ((, [[, $ followed by anything but a name, or line breaks; use \"shell\": false with args instead. An object gives a value per system.",
+          "description": "Program and arguments. It may contain variables such as ${file:path}. The caret position is ${file:line} and ${file:column}. The primary selection runs from ${selection:startLine} and ${selection:startColumn} to ${selection:endLine} and ${selection:endColumn}, and equals the caret when nothing is selected. Lines and columns start at 1. A column counts characters (Unicode scalar values) from the start of the line, not bytes or UTF-16 units. With \"shell\": false it is a single program. Otherwise, while the line has variables, the rest cannot contain backslashes, backticks, #, ((, [[, $ followed by anything but a name, or line breaks; use \"shell\": false with args instead. An object gives a value per system.",
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "$ref": "#/$defs/platformCommand" }
@@ -643,9 +775,9 @@
           ]
         },
         "env": {
-          "description": "Environment variables for the program. Values cannot use ${plugin:dir}. Variables that change how programs are found or loaded, such as PATH, LD_PRELOAD or NODE_OPTIONS, need the \"process\" permission. An object of objects keyed by system gives variables per system.",
+          "description": "Environment variables for the program. Values cannot use ${plugin:dir}. Variables that change how programs are found or loaded, such as PATH, LD_PRELOAD or NODE_OPTIONS, need the \"process\" permission. Names that start with WINC_ are reserved for Winc. An object of objects keyed by system gives variables per system.",
           "anyOf": [
-            { "type": "object", "additionalProperties": { "type": "string" } },
+            { "$ref": "#/$defs/envVariables" },
             { "$ref": "#/$defs/platformEnv" }
           ]
         },
@@ -662,7 +794,7 @@
           "enum": ["none", "selection", "document"]
         },
         "output": {
-          "description": "Where standard output goes after success. Background commands only.",
+          "description": "Where standard output goes after success. Background commands only. Use replaceSelectionAndKeep to keep the replacement text selected.",
           "$ref": "#/$defs/commandOutput"
         },
         "save": {
@@ -812,9 +944,9 @@
           ]
         },
         "env": {
-          "description": "Environment variables for the program. An object of objects keyed by system gives variables per system.",
+          "description": "Environment variables for the program. Names that start with WINC_ are reserved for Winc. An object of objects keyed by system gives variables per system.",
           "anyOf": [
-            { "type": "object", "additionalProperties": { "type": "string" } },
+            { "$ref": "#/$defs/envVariables" },
             { "$ref": "#/$defs/platformEnv" }
           ]
         },
@@ -864,16 +996,21 @@
         "default": { "type": ["string", "null"] }
       }
     },
+    "envVariables": {
+      "type": "object",
+      "propertyNames": { "not": { "pattern": "^[Ww][Ii][Nn][Cc]_" } },
+      "additionalProperties": { "type": "string" }
+    },
     "platformEnv": {
       "description": "Environment variables per system. The value of a system replaces default entirely. A system without its own key uses default.",
       "type": "object",
       "minProperties": 1,
       "additionalProperties": false,
       "properties": {
-        "macos": { "type": "object", "additionalProperties": { "type": "string" } },
-        "linux": { "type": "object", "additionalProperties": { "type": "string" } },
-        "windows": { "type": "object", "additionalProperties": { "type": "string" } },
-        "default": { "type": "object", "additionalProperties": { "type": "string" } }
+        "macos": { "$ref": "#/$defs/envVariables" },
+        "linux": { "$ref": "#/$defs/envVariables" },
+        "windows": { "$ref": "#/$defs/envVariables" },
+        "default": { "$ref": "#/$defs/envVariables" }
       }
     },
     "problemPatternList": {
@@ -903,12 +1040,14 @@
           "enum": [
             "notify",
             "replaceSelection",
+            "replaceSelectionAndKeep",
             "insert",
             "replaceDocument",
             "newDocument",
             "clipboard",
             "open",
-            "openFolder"
+            "openFolder",
+            "popup"
           ]
         },
         {
@@ -921,12 +1060,14 @@
               "enum": [
                 "notify",
                 "replaceSelection",
+                "replaceSelectionAndKeep",
                 "insert",
                 "replaceDocument",
                 "newDocument",
                 "clipboard",
                 "open",
-                "openFolder"
+                "openFolder",
+                "popup"
               ]
             },
             "path": {
@@ -937,6 +1078,10 @@
             "language": {
               "description": "Language of the new document. Only with newDocument.",
               "$ref": "#/$defs/identifier"
+            },
+            "title": {
+              "description": "Set to false to leave the command title out of the success notification. Only with notify.",
+              "type": "boolean"
             }
           }
         }
@@ -1097,6 +1242,10 @@
           "description": "Built-in icon shown before the entry text.",
           "$ref": "#/$defs/builtinIcon"
         },
+        "position": {
+          "description": "Place of the entry relative to the built-in items. The default is end.",
+          "enum": ["start", "end"]
+        },
         "when": {
           "description": "Condition under which the entry is shown.",
           "$ref": "#/$defs/when"
@@ -1113,8 +1262,8 @@
           "minLength": 1
         },
         "where": {
-          "description": "Bar that shows the button. The plugin toolbar is below the tab bar and appears when the active document has at least one visible toolbar button.",
-          "enum": ["tabBar", "statusBar", "toolbar"]
+          "description": "Bar that shows the button. The plugin toolbar is below the tab bar and appears when the active document has at least one visible toolbar button. The sidebar shows its buttons above the file tree, also when no document is open.",
+          "enum": ["tabBar", "statusBar", "toolbar", "sidebar"]
         },
         "title": {
           "description": "Button text and tooltip.",

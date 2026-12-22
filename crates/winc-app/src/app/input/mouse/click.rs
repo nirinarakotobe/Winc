@@ -2,6 +2,7 @@
 
 use super::super::touch;
 use super::*;
+use crate::app::git::log::BranchRow;
 use crate::app::git::panel::PanelHit;
 
 impl App {
@@ -33,16 +34,18 @@ impl App {
             return false;
         }
         let (x, y) = self.pointer.mouse;
+        let target = self.target_at(x, y);
+        if let Target::BarButton(id) = target {
+            return Self::bar_button_waits(id);
+        }
         matches!(
-            self.target_at(x, y),
+            target,
             Target::NoticeButton(..)
                 | Target::NoticeClose(_)
                 | Target::TreeTool(_)
                 | Target::SidebarButton
                 | Target::NewTab
                 | Target::Preview(_)
-                | Target::Browser
-                | Target::RunFile
                 | Target::LatexStatus
                 | Target::Placeholder(_)
                 | Target::Start(_)
@@ -86,7 +89,10 @@ impl App {
         let picker = matches!(
             target,
             Target::Picker
-                | Target::Scrollbar(Scrollbar::Picker | Scrollbar::SearchResults, _)
+                | Target::Scrollbar(
+                    Scrollbar::Picker | Scrollbar::SearchResults | Scrollbar::SearchPreview,
+                    _,
+                )
                 | Target::SearchDialog(_)
                 | Target::SearchDock(_)
         );
@@ -430,9 +436,7 @@ impl App {
         if self.settings.open {
             if self.is_settings_window() {
                 if let Some(direction) = self.resize_edge_at(x, y) {
-                    if let Some(window) = &self.window.handle {
-                        let _ = window.drag_resize_window(direction);
-                    }
+                    self.start_resize(direction);
                     return;
                 }
                 if let Some(control) = self.window_control_at(x, y) {
@@ -507,7 +511,10 @@ impl App {
             Target::Picker => {
                 self.click_picker(x, y);
             }
-            Target::Scrollbar(bar @ (Scrollbar::Picker | Scrollbar::SearchResults), grab) => {
+            Target::Scrollbar(
+                bar @ (Scrollbar::Picker | Scrollbar::SearchResults | Scrollbar::SearchPreview),
+                grab,
+            ) => {
                 self.grab_scrollbar(bar, grab);
             }
             Target::SearchDialog(part) => self.press_search_dialog(part, x, y),
@@ -518,7 +525,9 @@ impl App {
                 | Scrollbar::Outline
                 | Scrollbar::CommitHistory
                 | Scrollbar::GitPanel
-                | Scrollbar::LogBranches),
+                | Scrollbar::LogBranches
+                | Scrollbar::Debug(_)
+                | Scrollbar::Problems),
                 grab,
             ) => {
                 self.grab_scrollbar(bar, grab);
@@ -533,6 +542,10 @@ impl App {
                     Focus::Prompt
                 };
                 self.set_focus(focus);
+                self.click_field(x, y);
+            }
+            Target::TreeFilter => {
+                self.set_focus(Focus::TreeFilter);
                 self.click_field(x, y);
             }
             Target::Search => self.click_search(x, y),
@@ -559,9 +572,7 @@ impl App {
             Target::NewTab => self.press_new_tab(),
             Target::TabList => self.open_tab_list_menu(),
             Target::Preview(mode) => self.choose_preview_mode(mode),
-            Target::Browser => self.open_in_browser(),
-            Target::RunFile => self.run_active_file(),
-            Target::PluginButton(bar, index) => self.press_plugin_button(bar, index),
+            Target::BarButton(id) => self.click_bar_button(id),
             Target::MarkdownLink(link) => self.open_markdown_link(link),
             Target::MarkdownToc(target) => self.press_toc(target),
             Target::MarkdownText(_) => self.click_markdown(x, y),
@@ -598,6 +609,7 @@ impl App {
                     let preview = self.preview_index() == Some(index);
                     let was_active = self.editor.active == Some(index);
                     let can_rename = !double
+                        && self.config.rename_on_tab_click != Some(false)
                         && !preview
                         && was_active
                         && self.window.focused
@@ -691,9 +703,13 @@ impl App {
                     click.count = 2;
                 }
             }
-            // 分支面板里的分支：单击筛选，双击签出（第一次点击已经按它筛选了），
-            // 再连续点击不做别的。
-            Target::Log(target @ crate::app::git::log::LogTarget::BranchRow(i)) => {
+            // 分支和标签单击筛选，分支双击签出。分组和目录每次按下都要切换折叠。
+            Target::Log(target @ crate::app::git::log::LogTarget::BranchRow(i))
+                if matches!(
+                    self.log_branch_rows().get(i),
+                    Some(BranchRow::Branch { .. } | BranchRow::Tag(_))
+                ) =>
+            {
                 match self.click_count(x, y) {
                     1 => self.press_log(target),
                     2 => self.checkout_log_branch_row(i),
@@ -743,6 +759,7 @@ impl App {
                 self.show_whole_line(line);
             }
             Target::Blame(line) => self.click_blame(line),
+            Target::Breakpoint(line) => self.toggle_breakpoint(Some(line)),
             // 行尾标注只在按住主修饰键时查看提交，普通点击与点行尾空白相同。
             Target::InlineBlame(line) if self.command_held() => self.click_blame(line),
             Target::ChangeMark(_) => {
@@ -992,7 +1009,7 @@ impl App {
     /// 当前点击由触摸点按产生时取 [`touch::TAP_SLOP`]，容纳两次落指之间的位置偏差；
     /// 鼠标点击取 4 逻辑像素，容纳按下与松开之间指针的轻微移动。
     pub(super) fn repeat_slop(&self) -> f32 {
-        if self.touch.tapping {
+        if self.input.touch.tapping {
             touch::TAP_SLOP
         } else {
             4.0

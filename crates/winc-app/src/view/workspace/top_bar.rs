@@ -59,9 +59,11 @@ struct TabLabel {
     elided: bool,
 }
 
-/// 标签中除文本以外的部分的宽度（逻辑像素）：左内边距 10、文件图标、间隔 7，文本后的间隔 6、
-/// 关闭按钮 16、右内边距 6。
-const TAB_CHROME: f32 = 10.0 + icons::FILE_WIDTH + 7.0 + 6.0 + 16.0 + 6.0;
+/// 标签文本右侧到标签右沿的宽度（逻辑像素）：文本后的间隔 6、关闭按钮 16、右内边距 6。
+pub(in crate::view) const TAB_TAIL: f32 = 6.0 + 16.0 + 6.0;
+
+/// 标签中除文本以外的部分的宽度（逻辑像素）：左内边距 10、文件图标、间隔 7，以及 [`TAB_TAIL`]。
+const TAB_CHROME: f32 = 10.0 + icons::FILE_WIDTH + 7.0 + TAB_TAIL;
 
 /// 文件名与上级目录名之间的间距（逻辑像素）。
 const TAB_FOLDER_GAP: f32 = 6.0;
@@ -362,12 +364,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
                 draw_tab_fill(frame, p, full, true, false, clip);
             }
             let icon = (
-                tab.x
-                    + if app.config.ui_tab_close_left == Some(true) {
-                        32.0
-                    } else {
-                        10.0
-                    },
+                tab.x + 10.0 + tab_content_offset(app),
                 icon_center_y(app, tab, app.fonts.ui),
             );
             let text_x = if ghost.log {
@@ -515,9 +512,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     }
     app.hits.tabs = hits;
     draw_preview_button(app, frame);
-    draw_browser_button(app, frame);
-    draw_run_button(app, frame);
-    crate::view::plugin_buttons::draw_placed_buttons(
+    crate::view::bar_buttons::draw_placed_buttons(
         app,
         frame,
         winc_config::plugin::ButtonLocation::TabBar,
@@ -555,54 +550,6 @@ fn draw_terminal_return(app: &App, frame: &mut Frame<'_>) {
     );
 }
 
-/// 绘制标签栏右端的「在浏览器中打开」按钮（`Layout::browser`）：出现、消失时随按钮宽度淡入
-/// 淡出并缩放，同预览切换。
-fn draw_browser_button(app: &App, frame: &mut Frame<'_>) {
-    let present = app.browser_page().is_some();
-    let fx = &app.motion.module_fx.browser;
-    let hovered = present && app.pointer.hover == Hover::Browser;
-    let p = &*app.palette;
-    let color = if hovered { p.text } else { p.text_muted };
-    let look = (fx.share(present), fx.opacity(present), hovered, color);
-    draw_tab_button(app, frame, app.layout.browser, look, icons::globe);
-}
-
-/// 绘制标签栏右端的「运行当前文件」按钮（`Layout::run_file`），图标与终端面板的运行按钮同色；
-/// 出现、消失的动画同「在浏览器中打开」。
-fn draw_run_button(app: &App, frame: &mut Frame<'_>) {
-    let present = app.may_run_active_file();
-    let fx = &app.motion.module_fx.run_file;
-    let hovered = present && app.pointer.hover == Hover::RunFile;
-    let look = (
-        fx.share(present),
-        fx.opacity(present),
-        hovered,
-        app.palette.git_added,
-    );
-    draw_tab_button(app, frame, app.layout.run_file, look, icons::play_scaled);
-}
-
-/// 绘制标签栏右端的单个按钮 `button`。`look` 是（出现的比例，不透明度，是否悬停，图标颜色），
-/// `icon` 按中心、缩放比例、颜色和裁剪范围绘制图标；按钮宽度为 0 时不绘制。
-fn draw_tab_button(
-    app: &App,
-    frame: &mut Frame<'_>,
-    button: Rect,
-    (share, opacity, hovered, color): (f32, f32, bool, Color),
-    icon: fn(&mut Frame<'_>, (f32, f32), f32, Color, Rect),
-) {
-    if button.w <= 0.0 {
-        return;
-    }
-    let p = &*app.palette;
-    // 底色与图标一同淡入淡出，宽度变化途中不显示随按钮移动的底色。
-    frame.with_opacity(opacity, |frame| {
-        draw_button(frame, p, button, app.layout.top_bar, hovered, false);
-        let clip = button.intersect(app.layout.top_bar);
-        icon(frame, center(button), 0.6 + 0.4 * share, color, clip);
-    });
-}
-
 /// 绘制标签栏右端的「源代码 / 分栏 / 预览」三段切换，当前模式的按钮显示按下底色和正文色图标。
 ///
 /// 在可预览与不可预览的文件之间切换时（`App::track_modules`），按钮按比例收窄或展开
@@ -621,7 +568,7 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
     let p = &*app.palette;
     let share = app.motion.module_fx.preview.share(present);
     let opacity = app.motion.module_fx.preview.opacity(present);
-    let segments = crate::layout::preview_segments(group);
+    let segments = winc_layout::preview_segments(group);
     // 分栏按钮的图标随分栏的方向画成左右或上下两半。
     let rows = app.split_position().vertical();
     let hover = app.pointer.hover;
@@ -662,7 +609,7 @@ fn draw_tab(
     let active = app.editor.active == Some(index);
     let hovered = matches!(app.pointer.hover, Hover::Tab(i, _) if i == index);
     // 多选里不是当前的标签：底色是当前标签的一半深，文字用当前标签的颜色。
-    let marked = !active && app.tabs_multi_selected() && app.tab_selection().contains(&doc.id);
+    let marked = !active && app.marked_tabs().contains(&doc.id);
     // 不在前台的窗格的当前标签：底色同样一半深，文字淡一些，看得出哪个窗格在前台。
     let behind = active && app.panes.drawing_background;
 
@@ -675,12 +622,7 @@ fn draw_tab(
 
     // 图标按 `tab_icon_name` 取；日志标签绘制 Git 的图标。
     let icon = (
-        tab.x
-            + if app.config.ui_tab_close_left == Some(true) {
-                32.0
-            } else {
-                10.0
-            },
+        tab.x + 10.0 + tab_content_offset(app),
         icon_center_y(app, tab, app.fonts.ui),
     );
     let cx = if doc.log.is_some() {
@@ -804,6 +746,15 @@ pub(in crate::view) fn draw_tab_fill(
         frame.rect_clipped(tab, RADIUS_TAB, p.tab_fill, clip);
     } else if hovered {
         frame.rect_clipped(tab, RADIUS_TAB, p.hover, clip);
+    }
+}
+
+/// Move the icon and label together when the close button occupies the leading edge.
+pub(in crate::view) fn tab_content_offset(app: &App) -> f32 {
+    if app.config.ui_tab_close_left == Some(true) {
+        TAB_TAIL - 6.0
+    } else {
+        0.0
     }
 }
 

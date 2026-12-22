@@ -10,6 +10,8 @@ mod plugin_watch;
 mod quit;
 mod settings;
 pub use settings::{EditorRequest, LspSettingsAction};
+mod tab_windows;
+pub use tab_windows::MovingTab;
 mod theme_watch;
 
 use std::cell::{Cell, RefCell};
@@ -19,7 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use cpui_render::FontSystem;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopClosed, EventLoopProxy};
@@ -32,8 +33,8 @@ use crate::app::{App, UserEvent, font_set};
 use crate::bench::Bench;
 use crate::cli::Target;
 use crate::instance::{AppLock, Listener};
-use crate::theme::Themes;
 use quit::Quitting;
+use winc_theme::Themes;
 
 /// 窗口在本进程里的编号：建 [`App`] 时就定下（那时系统窗口还没建，没有 [`WindowId`]），
 /// 后台任务送回的事件靠它找回自己的窗口。
@@ -96,13 +97,13 @@ pub enum SettingsTarget {
     /// 打开设置（如已打开则切到前台）。
     Default,
     /// 打开并切到指定分类页。
-    Page(crate::layout::SettingsPage),
+    Page(winc_layout::SettingsPage),
     /// 打开并定位到指定设置项。
-    Setting(crate::layout::Setting),
+    Setting(winc_layout::Setting),
     /// 打开并切到指定插件详情页。
     Plugin(usize),
     /// 打开「快捷键」页并直接开始编辑指定命令的快捷键。
-    Shortcut(crate::keymap::RowId),
+    Shortcut(winc_keymap::RowId),
 }
 
 /// 窗口要本层代做的事：新建窗口、切换到其他窗口等窗口自身无法完成的操作，先记录下来，
@@ -125,6 +126,10 @@ pub enum Request {
     OpenOutside(PathBuf),
     /// 新建一个窗口，把窗口 `.0` 交出的文档 `.1` 放进去；不能新建窗口时交还窗口 `.0`。
     MoveToNewWindow(WindowKey, Handoff),
+    /// 在来源窗口列出可接收所选文档的其他编辑器窗口。
+    PickTabWindow(WindowKey, Vec<winc_editor::DocumentId>),
+    /// 将来源窗口中仍然打开的文档移入目标窗口。
+    MoveTabs(WindowKey, WindowKey, Vec<MovingTab>),
     /// 启动时为上次开着的目录新建窗口：用该目录记下的大小和位置，不相对当前窗口错开。
     RestoreWindow(PathBuf),
     /// 把窗口 `.0` 切到前台（它开着要打开的目录）；有激活令牌 `.1` 时凭它切换（Wayland）。
@@ -133,6 +138,9 @@ pub enum Request {
     Recent(Option<WindowKey>, crate::app::RecentChange),
     /// 通知其他窗口更新语言服务器项目的自动启动例外。
     LspProjectsExcluded(Option<WindowKey>, Vec<PathBuf>),
+    /// 窗口 `.0` 中的安装命令在目录 `.1` 所在的主机上运行结束：其他窗口刷新查找程序所用的
+    /// `PATH`，并重新查找插件页的程序。
+    ProgramsInstalled(Option<WindowKey>, PathBuf),
     /// 文件或目录从 `.0` 移到了 `.1`（在一个窗口剪切、到另一个窗口粘贴）：各窗口里打开的
     /// 文件、最近的文件、文件树跟着更新。
     Moved(PathBuf, PathBuf),
@@ -693,6 +701,14 @@ impl Winc {
                 }
                 false
             }
+            Request::ProgramsInstalled(from, folder) => {
+                for slot in &mut self.windows {
+                    if Some(slot.key) != *from {
+                        slot.app.receive_programs_installed(folder);
+                    }
+                }
+                false
+            }
             Request::Recent(from, change) => {
                 for slot in &mut self.windows {
                     if Some(slot.key) != *from {
@@ -930,12 +946,10 @@ impl Winc {
                         self.open_targets(event_loop, &[Target::path(file)], (&[], &[]), None);
                     }
                     Request::MoveToNewWindow(from, documents) => {
-                        // 不能新建窗口（临时打开）时放回原来的窗口，文档不会丢。
-                        let key = self.new_window(event_loop, None, None, true);
-                        if let Some(app) = self.by_key(key.unwrap_or(from)) {
-                            app.adopt_documents(documents.take());
-                        }
+                        self.move_to_new_window(event_loop, from, documents);
                     }
+                    Request::PickTabWindow(from, ids) => self.pick_tab_window(from, ids),
+                    Request::MoveTabs(from, to, tabs) => self.move_tabs(from, to, tabs),
                     Request::RestoreWindow(folder) => {
                         self.new_window(event_loop, Some(folder), None, false);
                     }
@@ -951,6 +965,7 @@ impl Winc {
                     // 已在 `settle` 里处理。
                     Request::Recent(..)
                     | Request::LspProjectsExcluded(..)
+                    | Request::ProgramsInstalled(..)
                     | Request::Moved(..)
                     | Request::DragOver(..)
                     | Request::DropOn(..) => {}
@@ -1281,7 +1296,8 @@ impl Winc {
         });
         let (config, cascade, fonts) = from.unwrap_or_default();
         // 同一进程中新开的窗口复用来源窗口的字体和字形缓存，两者配置相同，无需重新加载。
-        let fonts = match fonts.map_or_else(|| FontSystem::new(&font_set(&config)), Ok) {
+        let fonts = match fonts.map_or_else(|| crate::app::new_font_system(&font_set(&config)), Ok)
+        {
             Ok(fonts) => fonts,
             Err(e) => {
                 eprintln!("winc: 无法初始化渲染：{e}");
@@ -1290,6 +1306,7 @@ impl Winc {
         };
         let mut editor = Editor::default();
         editor.tab_width = config.tab_width.unwrap_or(editor.tab_width);
+        editor.set_indent_defaults(config.insert_spaces, config.tab_width);
         let (key, proxy) = self.reserve();
         let mut app = App::new(editor, proxy, Bench::off(), config, fonts, template.themes);
         app.watch_git_output();
@@ -1363,9 +1380,32 @@ impl ApplicationHandler<Envelope> for Winc {
                 }
             }
             UserEvent::UpdateState(state) => {
+                let failed = match &state {
+                    UpdateState::InstallFailed(error) => Some(error.clone()),
+                    _ => None,
+                };
+                let already_failed = matches!(
+                    *self.shared.update_state.borrow(),
+                    UpdateState::InstallFailed(_)
+                );
                 *self.shared.update_state.borrow_mut() = state;
+                if let Some(error) = failed
+                    && !already_failed
+                    && let Some(app) = self.active_editor_key().and_then(|key| self.by_key(key))
+                {
+                    app.notify(
+                        crate::app::NoticeKind::Error,
+                        winc_i18n::t!("settings-updates-install-failed", error = error.as_str()),
+                    );
+                }
                 for slot in &mut self.windows {
                     slot.app.request_redraw();
+                }
+            }
+            // Windows 的每个窗口都会收到系统广播，门户则只发一次。
+            UserEvent::SystemThemeChanged(theme) if cfg!(windows) => {
+                if let Some(app) = self.recipient(envelope.to) {
+                    app.system_theme_changed(theme);
                 }
             }
             UserEvent::SystemThemeChanged(theme) => {
@@ -1407,7 +1447,12 @@ impl ApplicationHandler<Envelope> for Winc {
                     crate::macos::check_for_updates(false);
                 }
                 #[cfg(not(target_os = "macos"))]
-                if on {
+                if on
+                    && !matches!(
+                        *self.shared.update_state.borrow(),
+                        UpdateState::InstallFailed(_)
+                    )
+                {
                     crate::updates::check();
                 }
             }

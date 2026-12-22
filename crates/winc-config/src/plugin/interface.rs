@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use super::issue::{
-    Expected, Issue, Reason, choice, optional_text, quoted, required, required_choice, text_field,
-    unknown_keys,
+    Expected, Issue, Reason, choice, optional_choice, optional_text, quoted, required,
+    required_choice, text_field, unknown_keys,
 };
-use super::keys::{BUTTON_FIELDS, BUTTON_LOCATIONS, MENU_FIELDS, MENU_LOCATIONS};
+use super::keys::{BUTTON_FIELDS, BUTTON_LOCATIONS, MENU_FIELDS, MENU_LOCATIONS, MENU_POSITIONS};
 use super::scope::Scope;
 use super::variables::has_input_reference;
 use super::{Json, KeybindingTarget, When};
@@ -48,6 +48,16 @@ impl MenuLocation {
     }
 }
 
+/// 插件菜单项相对于内置菜单项的位置。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MenuPosition {
+    /// 在内置菜单项之前。
+    Start,
+    /// 在内置菜单项之后。
+    #[default]
+    End,
+}
+
 /// 插件按钮的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonLocation {
@@ -57,11 +67,13 @@ pub enum ButtonLocation {
     StatusBar,
     /// 标签栏下方的插件工具栏。
     Toolbar,
+    /// 侧栏文件视图的标题行，位于文件树工具按钮左侧。
+    Sidebar,
 }
 
 impl ButtonLocation {
     /// 插件按钮栏的数量。
-    pub const COUNT: usize = Self::Toolbar as usize + 1;
+    pub const COUNT: usize = Self::Sidebar as usize + 1;
 }
 
 /// 插件菜单项及其显示条件。
@@ -75,6 +87,8 @@ pub struct Menu {
     pub title: Option<String>,
     /// Winc 内置图标的名称。
     pub icon: Option<&'static str>,
+    /// 相对于内置菜单项的位置。
+    pub position: MenuPosition,
     /// 显示条件。
     pub when: When,
     /// 条目在清单中的序号，从 0 开始，用于在问题说明中指出条目。
@@ -152,6 +166,10 @@ impl Menu {
             ),
             None => None,
         };
+        let position = match optional_choice(item, "position", MENU_POSITIONS)? {
+            Some("start") => MenuPosition::Start,
+            _ => MenuPosition::End,
+        };
         let when = When::parse(item, notes)?;
         when.check_settings(scope.settings)
             .map_err(|issue| issue.at("when"))?;
@@ -160,6 +178,7 @@ impl Menu {
             locations,
             title,
             icon,
+            position,
             when,
             entry: 0,
         })
@@ -184,6 +203,7 @@ impl Button {
         let location = match required_choice(item, "where", BUTTON_LOCATIONS)? {
             "tabBar" => ButtonLocation::TabBar,
             "statusBar" => ButtonLocation::StatusBar,
+            "sidebar" => ButtonLocation::Sidebar,
             _ => ButtonLocation::Toolbar,
         };
         let icon = match item.get("icon") {

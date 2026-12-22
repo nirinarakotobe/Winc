@@ -12,7 +12,7 @@ use super::body_size;
 use crate::app::App;
 use crate::app::preview::markdown::{DiagramLaid, DiagramTool, DiagramView, MAX_ZOOM, MIN_ZOOM};
 use crate::icons;
-use crate::theme::{PROSE_FONT, Palette, RADIUS_POPUP};
+use winc_theme::{PROSE_FONT, Palette, RADIUS_POPUP};
 use winc_typeset::{Colors, Cx, Env, Item, Memo};
 
 /// 工具栏按钮的边长（逻辑像素），与预览中代码块的复制按钮相同。
@@ -176,6 +176,7 @@ fn lay_diagram(
         cell: None,
         preedit: false,
         line_numbers: false,
+        code_wrap: true,
         tall: f32::INFINITY,
         repeat: 0,
         toggles: HashMap::new(),

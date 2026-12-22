@@ -5,7 +5,7 @@ use winc_i18n::t;
 use super::*;
 use crate::app::Focus;
 use crate::icons::Direction;
-use crate::layout::SearchButton;
+use winc_layout::SearchButton;
 
 /// 绘制查找条或全局搜索面板的搜索历史下拉按钮。
 pub(super) fn draw_history_button(
@@ -278,6 +278,27 @@ fn draw_search_bar(
         (true, false) => p.text_muted,
     };
     icons::filter(frame, center(parts.filter), filter_color, bar);
+    let dock_usable = !search.query.is_empty() && app.active_searchable_document().is_some();
+    draw_button(
+        frame,
+        p,
+        parts.dock,
+        bar,
+        dock_usable && hovered(SearchButton::Dock),
+        false,
+    );
+    let dock_color = if dock_usable {
+        p.text_muted
+    } else {
+        p.text_dim
+    };
+    icons::panel(
+        frame,
+        center(parts.dock),
+        app.result_tab_right(None),
+        dock_color,
+        bar,
+    );
     draw_button(
         frame,
         p,

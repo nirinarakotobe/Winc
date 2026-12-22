@@ -59,6 +59,10 @@ pub enum NoticeAction {
     TrustGitRepository(PathBuf),
     /// 「重新连接」：重新连接远端主机并回到其上的目录。
     Reconnect(PathBuf),
+    /// 查看连接失败时收到的诊断。
+    ConnectionError(String),
+    /// 「手动导入…」：选择手动下载好的远端服务程序（参数为目标系统，如 `Linux-x86_64`）。
+    ImportRemoteServer(String),
     /// 「取消」：取消正在进行的到远端主机的连接。
     CancelConnect,
     /// 「取消」：取消文件树里正在进行的复制。
@@ -94,6 +98,12 @@ pub enum NoticeAction {
     ShowSkippedKeymap(String),
     /// 「打开设置」：打开插件设置页并定位到该设置，参数为插件标识和设置的键。
     ShowPluginSetting(Box<(String, String)>),
+    /// 「安装」：运行插件为需要的程序给出的安装命令，参数为命令的完整标识和 `https://` 页面。
+    /// 有页面时第二个按钮在浏览器中打开它。
+    InstallRequired {
+        command: String,
+        url: Option<String>,
+    },
 }
 
 /// 提示的种类，决定提示条左侧的图标和颜色。
@@ -121,6 +131,7 @@ impl NoticeAction {
         match self {
             Self::LspFailure { .. } => Some(t!("lsp-retry")),
             Self::OpenConfig(..) => Some(t!("config-details")),
+            Self::InstallRequired { url: Some(_), .. } => Some(t!("workspace-notice-install")),
             _ => None,
         }
     }
@@ -136,6 +147,7 @@ impl NoticeAction {
                 t!("workspace-notice-show-output")
             }
             NoticeAction::ShowSkippedKeymap(_) => t!("settings-keys-view-skipped"),
+            NoticeAction::InstallRequired { .. } => t!("settings-plugin-required-install"),
             NoticeAction::Install { .. } | NoticeAction::OpenUrl(_) => {
                 t!("workspace-notice-install")
             }
@@ -146,6 +158,8 @@ impl NoticeAction {
                 t!("workspace-notice-open-settings")
             }
             NoticeAction::Reconnect(_) => t!("workspace-notice-reconnect"),
+            NoticeAction::ConnectionError(_) => t!("common-dialog-error-details"),
+            NoticeAction::ImportRemoteServer(_) => t!("workspace-remote-import-action"),
             NoticeAction::CancelConnect | NoticeAction::CancelCopy => {
                 t!("workspace-notice-cancel")
             }
@@ -394,6 +408,11 @@ impl App {
         ) {
             self.notices.hold(now);
         }
+        // 创建动画时钟会查询窗口所在显示器的刷新率，只在有提示到期时查询。
+        let due = self.notices.next_due()?;
+        if now < due {
+            return Some(due);
+        }
         let clock = self.clock(POPUP_OUT);
         if self.notices.expire(now, clock) {
             self.request_redraw();
@@ -419,6 +438,10 @@ impl App {
                 self.lsp_failure_action(&key, wake, true);
             }
             Some(NoticeAction::OpenConfig(..)) => self.show_config_problems(),
+            Some(NoticeAction::InstallRequired { url: Some(url), .. }) => {
+                let url = url.clone();
+                self.perform_notice_action(NoticeAction::OpenUrl(url));
+            }
             _ => {}
         }
         self.request_redraw();
@@ -478,6 +501,10 @@ impl App {
             NoticeAction::Reconnect(folder) => {
                 self.reopen_remote(&folder);
             }
+            NoticeAction::ConnectionError(error) => self.show_connection_error(error),
+            NoticeAction::ImportRemoteServer(system) => {
+                self.pick(crate::app::Pick::RemoteServer(system));
+            }
             NoticeAction::CancelConnect => self.cancel_remote(),
             NoticeAction::CancelCopy => self.cancel_copies(),
             NoticeAction::Reveal(path) => self.reveal_in_file_manager(&path),
@@ -499,6 +526,7 @@ impl App {
                 let (plugin, key) = *setting;
                 self.show_plugin_setting(&plugin, &key);
             }
+            NoticeAction::InstallRequired { command, .. } => self.run_install_command(&command),
         }
         self.request_redraw();
     }

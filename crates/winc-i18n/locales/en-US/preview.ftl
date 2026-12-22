@@ -58,6 +58,8 @@ preview-markdown-image-alt = Image
 preview-markdown-diagram-expand = Show All
 preview-markdown-diagram-collapse = Show Less
 preview-markdown-copied = Copied
+preview-markdown-code-wrap-on = Enable Word Wrap
+preview-markdown-code-wrap-off = Disable Word Wrap
 preview-markdown-link-hint = { $key }-click to open
 preview-markdown-heading-not-found = This heading isn’t in the document
 preview-markdown-toc-pin = Pin Heading List
@@ -99,7 +101,6 @@ preview-table-filter-summary = { $shown } / { $total } rows
 preview-table-filter-clear-all = Clear Filters
 
 ## Open in browser
-preview-browser-open = Open in Browser
 preview-browser-unsaved = Opened in the browser. It shows the last saved version; you have unsaved changes.
 preview-browser-failed = Couldn’t open the browser: { $error }
 preview-browser-none = No default browser is set

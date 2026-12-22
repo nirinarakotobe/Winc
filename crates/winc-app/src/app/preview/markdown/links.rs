@@ -128,15 +128,25 @@ impl App {
     /// 标题、勾选框），而非正文中的链接。
     pub(crate) fn markdown_link_is_control(&self, index: usize) -> bool {
         use crate::app::preview::markdown::laid::{
-            CODE_LANGUAGE, COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK,
+            CODE_LANGUAGE, CODE_WRAP, COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK,
         };
         self.hits
             .markdown_links
             .get(index)
             .is_some_and(|(_, url, ..)| {
-                [COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK, CODE_LANGUAGE]
-                    .iter()
-                    .any(|prefix| url.starts_with(prefix))
+                [
+                    COPY,
+                    DETAILS,
+                    EXPAND,
+                    FOLD,
+                    RUN,
+                    CODE_WRAP,
+                    TABLE,
+                    TASK,
+                    CODE_LANGUAGE,
+                ]
+                .iter()
+                .any(|prefix| url.starts_with(prefix))
             })
     }
 
@@ -162,7 +172,7 @@ impl App {
             };
             self.set_clipboard(code.to_string(), false);
             // 在代码块上就地提示，不占用状态栏；再点一次重新计时。
-            let until = std::time::Instant::now() + crate::theme::COPIED_PILL;
+            let until = std::time::Instant::now() + winc_theme::COPIED_PILL;
             self.preview.markdown.copied = Some((code, until));
             self.request_redraw();
             return;
@@ -171,6 +181,11 @@ impl App {
             if let Some(code) = self.hits.markdown_copy.clone() {
                 self.run_in_terminal(&code, false);
             }
+            return;
+        }
+        if url == crate::app::preview::markdown::laid::CODE_WRAP {
+            self.update_state(|state| state.markdown_code_nowrap = !state.markdown_code_nowrap);
+            self.request_redraw();
             return;
         }
         if let Some(op) = url.strip_prefix(crate::app::preview::markdown::laid::TABLE) {
@@ -265,13 +280,16 @@ impl App {
         // 名字中的 `.` 不一定是扩展名：按原名找不到时再按补上 `.md` 的名字找。
         let named = format!("{name}.md");
         match Path::new(name).extension() {
-            Some(_) => self.wiki_file(name).or_else(|| self.wiki_file(&named)),
-            None => self.wiki_file(&named),
+            Some(_) => self
+                .wiki_file(name, false)
+                .or_else(|| self.wiki_file(&named, false)),
+            None => self.wiki_file(&named, false),
         }
     }
 
     /// 返回文件名（或路径的末尾）为 `wanted` 的文件，规则见 [`Self::wiki_target`]。
-    fn wiki_file(&self, wanted: &str) -> Option<PathBuf> {
+    /// 预览图片时，同目录文件由后台读取任务检查。
+    pub(in crate::app) fn wiki_file(&self, wanted: &str, preview: bool) -> Option<PathBuf> {
         let wanted = wanted.replace('\\', "/");
         let here = (self.editor.active()).and_then(|doc| doc.path.as_deref()?.parent());
         let index = &self.overlays.picker.index;
@@ -297,7 +315,7 @@ impl App {
         };
         found.min_by_key(shared).or_else(|| {
             let sibling = here?.join(&wanted);
-            self.may_be_file(&sibling).then_some(sibling)
+            (preview || self.may_be_file(&sibling)).then_some(sibling)
         })
     }
 

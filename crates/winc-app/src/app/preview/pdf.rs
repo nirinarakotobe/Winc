@@ -239,6 +239,9 @@ pub(crate) struct PdfPreview {
     generation: u64,
     /// 向渲染线程发请求；丢弃时线程结束，文档随之关闭。
     requests: Option<mpsc::Sender<Request>>,
+    /// 后台渲染线程的句柄：切标签时非阻塞回收已结束的线程，退出时逐个等待其退出并释放系统的
+    /// PDF 文档对象（避免 Windows 在 `ExitProcess` 卸载图形驱动 DLL 期间并发析构 `PdfDocument`）。
+    workers: Vec<std::thread::JoinHandle<()>>,
     /// 当前需要的（页号，位图宽度）及其次序（从 0 起，越小越先渲染）：渲染线程每次取次序最小的
     /// 请求，不在其中的请求跳过（见 [`take_next`]）。每帧绘制时更新。
     wanted: Arc<Mutex<HashMap<(usize, u32), usize>>>,
@@ -296,6 +299,7 @@ impl Default for PdfPreview {
             places: HashMap::new(),
             generation: 0,
             requests: None,
+            workers: Vec::new(),
             wanted: Arc::default(),
             requested: HashSet::new(),
             sender,
@@ -321,6 +325,15 @@ impl Default for PdfPreview {
             strip_height: 0.0,
             current: 0,
             tools: tools::Tools::default(),
+        }
+    }
+}
+
+impl Drop for PdfPreview {
+    fn drop(&mut self) {
+        self.requests = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -374,6 +387,7 @@ impl PdfPreview {
         self.restore = None;
         self.doc = None;
         self.requests = None;
+        self.workers.retain(|worker| !worker.is_finished());
         self.generation += 1;
         self.requested.clear();
         if let Ok(mut wanted) = self.wanted.lock() {
@@ -410,10 +424,29 @@ impl PdfPreview {
         Some(page_rects(pages, self.body().w, self.zoom).0)
     }
 
-    /// 第 `page` 页（从 0 起）内比例 `top` 处的滚动位置，上方留出页间距；还没排版时为 `None`。
-    pub(crate) fn place_y(&self, page: usize, top: f32) -> Option<f32> {
-        let rect = *self.current_rects()?.get(page)?;
-        Some((rect.y + top * rect.h - GAP).max(0.0))
+    /// 滚动到第 `page` 页（从 0 起）内比例 `top` 处，上方留出页间距。
+    ///
+    /// 尚未完成本次排版（`height == 0`）时暂存为待恢复位置，待 `lay_out` 算出总高度后再定位，
+    /// 避免在 `max_scroll() == 0` 时被截断回第一页。
+    pub(crate) fn scroll_to_place(&mut self, page: usize, top: f32) -> bool {
+        if self.height > 0.0 {
+            let Some(rect) = self
+                .current_rects()
+                .and_then(|rects| rects.get(page).copied())
+            else {
+                return false;
+            };
+            self.scroll = (rect.y + top * rect.h - GAP).clamp(0.0, self.max_scroll());
+            return true;
+        }
+        let Some(Ok(pages)) = self.pages.as_ref() else {
+            return false;
+        };
+        if page >= pages.len() {
+            return false;
+        }
+        self.restore = Some((page, top));
+        true
     }
 
     /// 窗口坐标 (`x`, `y`) 落在哪一页（从 0 起）的哪里（横、纵占页宽、页高的比例）。
@@ -587,9 +620,15 @@ impl App {
                     notify();
                 }
             });
-        if spawned.is_err() {
-            pdf.requests = None;
-            pdf.pages = Some(Err(winc_i18n::t!("preview-pdf-render-failed").to_owned()));
+        match spawned {
+            Ok(worker) => {
+                pdf.workers.retain(|w| !w.is_finished());
+                pdf.workers.push(worker);
+            }
+            Err(_) => {
+                pdf.requests = None;
+                pdf.pages = Some(Err(winc_i18n::t!("preview-pdf-render-failed").to_owned()));
+            }
         }
     }
 
@@ -912,5 +951,37 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.poll_pdf();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_to_place_defers_until_layout_when_height_is_unset() {
+        let mut pdf = PdfPreview::default();
+        let pages: Arc<[PageSize]> = Arc::from([
+            PageSize {
+                width: 600.0,
+                height: 800.0,
+            },
+            PageSize {
+                width: 600.0,
+                height: 800.0,
+            },
+            PageSize {
+                width: 600.0,
+                height: 800.0,
+            },
+        ]);
+        pdf.pages = Some(Ok(Arc::clone(&pages)));
+        pdf.area = Rect::new(0.0, 0.0, 500.0, 600.0);
+        // 打开/重编译后尚未排版：height 为 0，不应被 max_scroll() == 0 截断回第一页。
+        assert!(pdf.scroll_to_place(2, 0.25));
+        let (rects, _) = pdf.lay_out(&pages, 500.0);
+        let expected = (rects[2].y + 0.25 * rects[2].h).clamp(0.0, pdf.max_scroll());
+        assert!((pdf.scroll - expected).abs() < 0.01);
+        assert!(pdf.scroll > rects[1].y);
     }
 }

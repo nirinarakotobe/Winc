@@ -6,10 +6,19 @@
 //! 被后一段的底色遮住；对比度不够时按 `terminal.minimumContrast` 调整文字的颜色，以颜色拼接图形的字
 //! 符（制表符、方块元素、Powerline 分隔符）除外。
 
+mod debug;
+
+pub(in crate::view) use debug::{STATUS_CHROME, STATUS_DOT, STATUS_GAP, STATUS_PAD};
 mod grid;
 mod list;
 mod powerline;
+mod problems;
 mod tabs;
+
+/// 返回底部状态栏使用的调试状态胶囊（不含异常原因后缀）。
+pub(in crate::view) fn debug_status_badge(app: &App) -> Option<(String, Color, Color, Color)> {
+    debug::status_badge(app, false)
+}
 
 use grid::*;
 
@@ -21,20 +30,32 @@ use winc_pty::width::cells;
 use super::*;
 use crate::app::Focus;
 use crate::app::MARK_W;
-use crate::app::terminal::strip::{TAB_GAP, TAB_MIN};
+use crate::app::terminal::strip::{TAB_GAP, TAB_STANDARD};
 use crate::app::terminal::{
     BAND_X, BlockHit, Dock, FIND_OPTIONS_MIN, FindPart, HeaderHit, TabEnd, TermTab, ViewRow,
     format_duration, header_height, tab_inset,
 };
-use crate::theme::{BUTTON, BUTTON_GAP, BUTTON_SMALL, RADIUS_TAB, TOGGLE_W, readable};
+use winc_theme::{BUTTON, BUTTON_GAP, BUTTON_SMALL, RADIUS_TAB, TOGGLE_W, readable};
 
 /// 标签栏上一个标签的高度（逻辑像素），与编辑区的标签相同。
-const TAB_H: f32 = crate::theme::TAB_HEIGHT;
+const TAB_H: f32 = winc_theme::TAB_HEIGHT;
+/// 标签左内边距（逻辑像素），与编辑区标签相同。
+pub(super) const TAB_PAD_X: f32 = 10.0;
+/// 状态点的直径（逻辑像素），与编辑区标签的未保存圆点相同。
+const TAB_DOT: f32 = 6.0;
+/// 终端标签文字离左沿的距离（逻辑像素）：左内边距、状态点、间隔 6。状态点的位置总是留着，
+/// 状态变化时标签宽度不变。
+pub(super) const TAB_TEXT_X: f32 = TAB_PAD_X + TAB_DOT + 6.0;
+/// 名字宽 `text`、文字左起 `text_x`（逻辑像素）的标签需要的宽度：名字向上取整，使标签宽度
+/// 和名字可用的宽度都是整数逻辑像素，小数缩放下名字也不会因为舍入少一点点而被省略。
+pub(super) fn tab_width(text: f32, text_x: f32) -> f32 {
+    text.ceil() + text_x + workspace::top_bar::TAB_TAIL
+}
 /// 最右端的按钮离面板右边的距离（逻辑像素），与编辑区标签栏相同。
 const BUTTONS_END: f32 = 8.0;
 /// 横向标签时标签栏至少留给标签的宽度（逻辑像素）：一个标准宽度的标签和「+」。面板更窄时
 /// 依次省去拆分、移到编辑器标签和最大化按钮。
-const TABS_KEPT: f32 = TAB_MIN + TAB_GAP + BUTTON;
+const TABS_KEPT: f32 = TAB_STANDARD + TAB_GAP + BUTTON;
 /// 成功命令色带的不透明度（0–1）：大多数命令都成功，满色的长条会比失败的红色更显眼。
 ///
 /// 取自调参：对照深色和浅色主题，长输出旁的色带可辨认且不抢正文。鼠标悬停时恢复满色。
@@ -213,6 +234,18 @@ fn draw_panel(app: &mut App, frame: &mut Frame<'_>) {
             workspace::outline::draw_outline(app, frame);
         });
     }
+    if app.debug_tab_shown() {
+        let dock = app.aux_tab_dock(crate::app::AuxTab::Debug);
+        frame.with_opacity(dock_fade(app, dock), |frame| {
+            debug::draw(app, frame);
+        });
+    }
+    if app.problems_tab_shown() {
+        let dock = app.aux_tab_dock(crate::app::AuxTab::Problems);
+        frame.with_opacity(dock_fade(app, dock), |frame| {
+            problems::draw(app, frame);
+        });
+    }
     // Separate each terminal panel header from its contents.
     for &at in &groups {
         let card = if aux_groups.contains(&at) {
@@ -260,7 +293,6 @@ pub(in crate::view) fn draw_editor_terminal(app: &mut App, frame: &mut Frame<'_>
         .terminal_groups
         .resize_with(app.terminal.group_count(), Vec::new);
     let previous = std::mem::take(&mut app.hits.terminal);
-    app.hits.terminal = Vec::new();
     app.with_terminal_group(at, |app| {
         with_terminal_palette(app, |app| {
             frame.surface(app.layout.editor, app.palette.terminal_bg);
@@ -277,34 +309,31 @@ pub(in crate::view) fn draw_editor_terminal(app: &mut App, frame: &mut Frame<'_>
 
 /// 编辑区中的终端标签正在改名时，在标签栏中该标签的位置绘制输入框。
 fn draw_editor_rename(app: &mut App, frame: &mut Frame<'_>) {
-    let Some(index) = app.editor.active else {
+    // 改名状态由各栏共用，只覆盖目标会话的标签。
+    let Some(active) = app.terminal.tab().map(|tab| tab.id) else {
         return;
     };
+    if app.terminal.rename.is_none() {
+        return;
+    }
     let Some(rect) = app
         .hits
         .tabs
         .iter()
-        .find(|hit| hit.index == index)
+        .find(|hit| Some(hit.index) == app.editor.active)
         .map(|hit| hit.tab)
     else {
         return;
     };
-    let Some(mut rename) = app.terminal.rename.take() else {
+    let Some((id, mut field)) = app.terminal.rename.take_if(|(id, _)| *id == active) else {
         return;
     };
-    let mut hits = Vec::new();
     let clip = rect.intersect(app.tabs.view);
-    let caret = draw_terminal_tab(
-        app,
-        frame,
-        app.terminal.active,
-        rect,
-        clip,
-        &mut hits,
-        Some(&mut rename),
-    );
-    app.terminal.rename = Some(rename);
-    app.hits.terminal.extend(hits);
+    let caret = draw_tab_rename(app, frame, rect, clip, &mut field);
+    app.terminal.rename = Some((id, field));
+    app.hits
+        .terminal
+        .push((clip, HeaderHit::Tab(app.terminal.active)));
     if caret.is_some() {
         app.ime.cursor = caret;
     }
@@ -734,7 +763,7 @@ fn draw_sticky(
         None => {
             // 命令行还没取到时用块里记的命令，字体与取到后的一行相同，不在两者之间跳变。
             let text = format!("$ {}", block.text);
-            let font = Font::new(crate::theme::TERMINAL_FONT, app.fonts.terminal);
+            let font = Font::new(winc_theme::TERMINAL_FONT, app.fonts.terminal);
             frame.text(font, (grid.x, baseline), &text, p.text_muted, clip);
         }
     }
@@ -773,7 +802,7 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     let aux = app.aux_tab_shown_in_group(app.terminal.group_at);
     let shown_aux = app.shown_aux_tab_in(dock).filter(|_| aux);
     let actions = aux || app.terminal_panel_actions_here();
-    let vertical = app.terminal_tab_list().is_some();
+    let vertical = !aux && app.terminal_tab_list().is_some();
     let slot = BUTTON + TAB_GAP;
     let hide = Rect::new(end - BUTTONS_END - BUTTON, button_y, BUTTON, BUTTON);
     // 两侧面板都在用时不显示换位置：各终端分别移到另一侧面板。辅助标签总能整体移过去。
@@ -784,8 +813,10 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     let fold_shown =
         shown_aux == Some(crate::app::AuxTab::Outline) && !app.panels.outline.items.is_empty();
     // 能选的 shell 不止一个时，「+」右边是选 shell 的按钮。
-    let shell_menu = !aux && app.terminal_shell_list().len() > 1;
+    let shell_menu = !aux && app.terminal_menu_shown();
+    let has_aux_tabs = app.aux_tab_group(app.terminal.group_at);
     let tabs = match vertical {
+        true if has_aux_tabs => TABS_KEPT,
         true => 0.0,
         false => TABS_KEPT + slot * f32::from(u8::from(shell_menu)),
     };
@@ -811,7 +842,9 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     let reopen =
         (reopen_shown || fold_shown).then(|| Rect::new(tools_x - slot, button_y, BUTTON, BUTTON));
     let tools_x = reopen.map_or(tools_x, |r| r.x);
-    let run = match actions && !aux {
+    // 横向标签时运行按钮靠右，先算出位置以留出标签栏宽度；竖向标签时运行按钮紧跟在左侧辅助标签
+    // 之后，等辅助标签绘制完取得 `new_x` 再排布，避免与搜索、书签、调试等辅助标签重叠。
+    let run = match actions && !aux && !vertical {
         true => run_buttons(app, frame, left, tools_x - TAB_GAP, button_y),
         false => None,
     };
@@ -831,6 +864,23 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     };
     let area = Rect::new(left, header.y, room.max(0.0), header.h).intersect(header);
     let (new_x, mut hits) = tabs::draw_header_tabs(app, frame, area, y);
+    let aux_separator = vertical && new_x > left;
+    let run = run.or_else(|| {
+        (actions && !aux && vertical).then(|| {
+            let run_left = if aux_separator { new_x + 11.0 } else { new_x };
+            run_buttons(app, frame, run_left, tools_x - TAB_GAP, button_y)
+        })?
+    });
+    if aux_separator && run.is_some() {
+        let rule_h = 14.0;
+        let rule_y = card.y + (header.h - rule_h) / 2.0;
+        frame.rect_clipped(
+            Rect::new(new_x + 4.0, rule_y, 1.0, rule_h),
+            0.0,
+            p.separator,
+            header,
+        );
+    }
     if !vertical && !aux {
         let new = Rect::new(new_x, button_y, BUTTON, BUTTON);
         if app.pointer.hover == Hover::TerminalHeader(HeaderHit::New) {
@@ -1088,6 +1138,28 @@ fn draw_run_buttons(
     }
 }
 
+/// 终端面板和编辑器标签共用的改名输入框，返回可见的光标范围。
+fn draw_tab_rename(
+    app: &App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    clip: Rect,
+    field: &mut TextField,
+) -> Option<Rect> {
+    let p = &*app.palette;
+    workspace::top_bar::draw_tab_fill(frame, p, rect, true, false, clip);
+    let focused = app.focus == Focus::TerminalRename;
+    let field_rect = rect.inset(3.0, 3.0);
+    let area = field_rect.inset(6.0, 0.0);
+    let caret = frame.within(clip, |frame| {
+        field_box(app, frame, field_rect, p.tab_fill, focused, false);
+        draw_bar_field(app, frame, area, field, "", focused)
+    });
+    caret
+        .map(|caret| caret.intersect(clip))
+        .filter(|caret| caret.w > 0.0 && caret.h > 0.0)
+}
+
 /// 第 `i` 个终端标签：底色、名字、未查看的命令结束小点、关闭按钮，记录各处的命中区域。
 ///
 /// 正在改这个标签的名字（`rename`）时名字换成输入框，返回输入框的光标。
@@ -1103,18 +1175,8 @@ fn draw_terminal_tab(
     let p = &*app.palette;
     let tab = &app.terminal.tabs[i];
     if let Some((_, field)) = rename.filter(|(id, _)| *id == tab.id) {
-        workspace::top_bar::draw_tab_fill(frame, p, rect, true, false, clip);
-        let focused = app.focus == Focus::TerminalRename;
-        let field_rect = rect.inset(3.0, 3.0);
-        let area = field_rect.inset(6.0, 0.0);
         hits.push((rect.intersect(clip), HeaderHit::Tab(i)));
-        let caret = frame.within(clip, |frame| {
-            field_box(app, frame, field_rect, p.tab_fill, focused, false);
-            draw_bar_field(app, frame, area, field, "", focused)
-        });
-        return caret
-            .map(|caret| caret.intersect(clip))
-            .filter(|caret| caret.w > 0.0 && caret.h > 0.0);
+        return draw_tab_rename(app, frame, rect, clip, field);
     }
     let active = i == app.terminal.active && !app.aux_tab_shown_in_group(app.terminal.group_at);
     let hovered = matches!(app.pointer.hover, Hover::TerminalHeader(HeaderHit::Tab(j) | HeaderHit::Close(j)) if j == i);
@@ -1134,22 +1196,27 @@ fn draw_terminal_tab(
         } else {
             p.text_muted
         };
-        draw_tab_label(app, frame, rect, clip, tab.label(), color);
+        draw_tab_label(app, frame, rect, clip, tab.label(), TAB_TEXT_X, color);
     } else {
         draw_tab(
             app,
             frame,
             rect,
             clip,
-            tab.label(),
+            (tab.label(), TAB_TEXT_X),
             (active, hovered),
             color,
         );
     }
-    // 左上角的圆点，颜色见 [`mark_color`]。
+    // 名字左边垂直居中的圆点，颜色见 [`mark_color`]，横向位置与编辑区标签的图标对齐。
     if let Some(dot) = tab.group_mark().map(|mark| mark_color(p, mark)) {
-        let at = Rect::new(rect.x + 3.0, rect.y + 3.0, 5.0, 5.0);
-        frame.rect_clipped(at, 2.5, dot, clip);
+        let at = Rect::new(
+            rect.x + TAB_PAD_X + workspace::top_bar::tab_content_offset(app),
+            rect.y + (rect.h - TAB_DOT) / 2.0,
+            TAB_DOT,
+            TAB_DOT,
+        );
+        frame.rect_clipped(at, TAB_DOT / 2.0, dot, clip);
     }
     let close = workspace::top_bar::tab_close(rect, app.config.ui_tab_close_left == Some(true));
     if active || hovered {
@@ -1182,12 +1249,12 @@ fn draw_tab(
     frame: &mut Frame<'_>,
     rect: Rect,
     clip: Rect,
-    label: &str,
+    (label, text_x): (&str, f32),
     (active, hovered): (bool, bool),
     color: Color,
 ) {
     workspace::top_bar::draw_tab_fill(frame, &app.palette, rect, active, hovered, clip);
-    draw_tab_label(app, frame, rect, clip, label, color);
+    draw_tab_label(app, frame, rect, clip, label, text_x, color);
 }
 
 /// 标签 `rect` 上的名字 `label`：路径截掉中间，其余截掉末尾。
@@ -1197,14 +1264,12 @@ fn draw_tab_label(
     rect: Rect,
     clip: Rect,
     label: &str,
+    text_x: f32,
     color: Color,
 ) {
-    let left = if app.config.ui_tab_close_left == Some(true) {
-        32.0
-    } else {
-        10.0
-    };
-    let text = Rect::new(rect.x + left, rect.y, rect.w - 32.0, TAB_H);
+    let text_w = rect.w - text_x - workspace::top_bar::TAB_TAIL;
+    let text_x = text_x + workspace::top_bar::tab_content_offset(app);
+    let text = Rect::new(rect.x + text_x, rect.y, text_w.max(0.0), TAB_H);
     // 路径的两端都有用；命令和进程名从头读，开头足以辨认。
     let label = if label.contains(['/', '\\']) {
         ellipsize(frame, label, app.fonts.ui, text.w)

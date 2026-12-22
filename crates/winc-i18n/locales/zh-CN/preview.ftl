@@ -58,6 +58,8 @@ preview-markdown-image-alt = 图片
 preview-markdown-diagram-expand = 展开全部
 preview-markdown-diagram-collapse = 收起
 preview-markdown-copied = 已复制
+preview-markdown-code-wrap-on = 启用自动换行
+preview-markdown-code-wrap-off = 禁用自动换行
 preview-markdown-link-hint = { $key } 单击打开
 preview-markdown-heading-not-found = 未在文档中找到此标题
 preview-markdown-toc-pin = 钉住标题列表
@@ -99,7 +101,6 @@ preview-table-filter-summary = 显示 { $shown } / { $total } 行
 preview-table-filter-clear-all = 清除筛选
 
 ## 在浏览器中打开
-preview-browser-open = 在浏览器中打开
 preview-browser-unsaved = 已在浏览器中打开；浏览器显示上次保存的内容，不含未保存的修改
 preview-browser-failed = 无法打开浏览器：{ $error }
 preview-browser-none = 未设置默认浏览器
