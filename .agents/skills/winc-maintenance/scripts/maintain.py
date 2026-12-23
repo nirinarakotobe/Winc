@@ -1,4 +1,4 @@
-"""Run from the fork root. Only prepare and validate write to a candidate."""
+"""Run diagnostics from the fork root. Use phase.py for approved candidate operations."""
 import argparse
 import json
 import os
@@ -42,7 +42,7 @@ def resolve(tag):
     return refs.get(ref + "^{}", refs[ref])
 
 
-def detect():
+def latest():
     # Keep authentication and config, but never format the API response for a terminal.
     gh_env = dict(os.environ, NO_COLOR="1", GH_FORCE_TTY="", CLICOLOR_FORCE="0")
     data = subprocess.check_output(
@@ -51,7 +51,11 @@ def detect():
     )
     release = json.loads(data)
     tag = stable(release)
-    print(tag, resolve(tag), release["published_at"])
+    return tag, resolve(tag), release["published_at"]
+
+
+def detect():
+    print(*latest())
 
 
 def check_dev():
@@ -70,10 +74,23 @@ def check_dev():
             print(name, "up to date" if sha == tips[2] else "can fast-forward")
 
 
-def candidate(tag, sha, dest, prepare):
+def identity(dest):
+    head = git(dest, "rev-parse", "HEAD")
+    return head, git(dest, "rev-parse", head + "^{tree}")
+
+
+def check_index_flags(dest):
+    # -v lowercases assume-unchanged entries. S and s mark skip-worktree.
+    entries = subprocess.check_output(["git", "-C", dest, "ls-files", "-v", "-z"])
+    require(not any(row[:1].islower() or row.startswith(b"S ") for row in entries.split(b"\0")),
+            "unsafe index flags: assume-unchanged or skip-worktree")
+
+
+def candidate(tag, sha, dest, prepare, *, expected=None, approved_base=None):
     require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
             and re.fullmatch("[a-f0-9]{40}", sha), "invalid tag or SHA")
     base = git(ROOT, "rev-parse", "refs/heads/mine")
+    require(approved_base is None or base == approved_base, "mine changed after approval")
     branch = "update/" + tag
     require(dest.parent == ROOT.parent and dest != ROOT, "choose a sibling directory")
     print("mine", base, "release", tag, sha, "clone", dest, flush=True)
@@ -101,48 +118,47 @@ def candidate(tag, sha, dest, prepare):
         require(tuple(map(int, old.split("."))) < tuple(map(int, tag[1:].split("."))),
                 "same or older version with a different history")
         git(dest, "merge", "--no-ff", "--no-commit", sha)
+        check_index_flags(dest)
         print("review and commit the merge in the clone")
         return
 
     require(dest.joinpath(".git").is_dir() and git(dest, "branch", "--show-current") == branch,
             "unexpected clone or branch")
+    check_index_flags(dest)
     print(git(dest, "status", "-sb"), flush=True)
     require(not (dest / ".git/MERGE_HEAD").exists() and not git(dest, "status", "--porcelain"),
             "resume the review in the clone")
-    head = git(dest, "rev-parse", "HEAD")
+    head, tree = identity(dest)
+    require(expected is None or (head, tree) == expected, "candidate changed after review")
     require(ancestor(dest, base, head) and ancestor(dest, sha, head)
             and git(dest, "show", sha + ":VERSION") == tag[1:]
             and git(dest, "show", "HEAD:VERSION") == tag[1:], "incompatible history or VERSION")
     print("candidate", head, git(dest, "rev-parse", "HEAD^{tree}"), flush=True)
     if prepare:
         print("already integrated" if ancestor(dest, sha, base) else "ready for validation")
-        return
+        return head
     subprocess.run(["git", "diff", "--check", sha, head], cwd=dest, check=True)
     subprocess.run(["git", "diff", "--stat", sha, head], cwd=dest, check=True)
+    require(identity(dest) == (head, tree) and not git(dest, "status", "--porcelain"),
+            "candidate changed before validation")
+    check_index_flags(dest)
     subprocess.run(["bash", Path(__file__).resolve().with_name("validate.sh")], cwd=dest, check=True)
+    check_index_flags(dest)
     require(git(dest, "rev-parse", "HEAD") == head and not git(dest, "status", "--porcelain")
             and git(ROOT, "rev-parse", "refs/heads/mine") == base, "repository state changed during testing")
     print("automated validation passed", head)
+    return head
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("detect", "dev", "prepare", "validate"):
-        sub = commands.add_parser(name)
-        if name in ("prepare", "validate"):
-            sub.add_argument("tag")
-            sub.add_argument("sha")
-            sub.add_argument("dest", type=Path)
+    parser.add_argument("command", choices=("detect", "dev"))
     args = parser.parse_args()
     require(Path(git(ROOT, "rev-parse", "--show-toplevel")) == ROOT, "run from the repository root")
     if args.command == "detect":
         detect()
-    elif args.command == "dev":
-        check_dev()
     else:
-        require(not args.dest.is_symlink(), "symbolic links are not allowed")
-        candidate(args.tag, args.sha, args.dest.resolve(), args.command == "prepare")
+        check_dev()
 
 
 if __name__ == "__main__":
